@@ -142,6 +142,9 @@ def run_due():
                                pluck="name", order_by="next_run asc", limit_page_length=50):
         doc = frappe.get_doc(DOCTYPE, name)
         nxt = compute_next(doc, now)
+        if cstr(doc.title).startswith(DEFER_PREFIX):
+            # a saved question keeps a safety time: if the run is lost (worker restart), it is tried again
+            nxt = now + timedelta(minutes=15)
         frappe.db.set_value(DOCTYPE, name, {"next_run": nxt, "enabled": 1 if nxt else 0}, update_modified=False)
         frappe.db.commit()  # saved before the run, so it never runs twice
         _running(doc.user or doc.owner, True)
@@ -172,10 +175,10 @@ def run_one(name, manual=False):
                 error = "This user may no longer use the assistant."
             if not error:
                 result = {}
-                for attempt in range(2):  # one retry if the free AI service is busy
+                deferred = cstr(doc.title).startswith(DEFER_PREFIX)
+                for attempt in range(1 if deferred else 2):  # one retry if the free AI service is busy
                     frappe.local.ats_ai_datasets = []
                     calls, started = [], time.time()
-                    deferred = cstr(doc.title).startswith(DEFER_PREFIX)
                     rule = DEFERRED_RULE if deferred else AUTOMATION_RULE.format(title=cstr(doc.title).replace('"', "'"))
                     result = api._answer(doc.question, None, calls, None, rule)
                     audit.log(question=f"[Automation: {doc.title}] {doc.question}", answer=result.get("answer"),
