@@ -416,6 +416,12 @@ def _progress(rid, text):
 
 
 URDU_SCRIPT = re.compile(r"[\u0600-\u06FF]")
+# a day's attendance (present / absent / late, department-wise, chart): only attendance_summary counts machine
+# punches + attendance + leave the right way; the Attendance table alone is not marked yet for today
+ATT_Q = re.compile(r"\b(attendance|attendence|atendance|hazri|haazri|hazir|haazir|present|absent|ghair[ -]?hazir|late)\b",
+                   re.I)
+ATT_TOOLS = ("attendance_summary", "overview", "missing_checkout", "plan_mark_attendance",
+             "plan_remove_duplicate_attendance")
 WEB_Q = re.compile(r"\b(president|prime minister|wazir[ -]?e[ -]?azam|governor|chief minister|ceo of|capital of|"
                    r"population|who is|kon hai|kaun hai|kaun tha|kon tha)\b", re.I)
 WHAT_IF = re.compile(r"\b(agar|agr|what if|whatif|if we|suppose|farz)\b", re.I)
@@ -556,6 +562,11 @@ def _answer(question, history, calls, rid=None, page_rule=""):
         extra += "\nREPLY LANGUAGE: " + LANG_NAMES.get(want, "the user's language") + \
                  " (the language of the user's own message). Write every sentence in it, also when the request " \
                  "above is written in English.\n"
+    att_question = (not chat_only and bool(ATT_Q.search(question)) and "action" not in groups
+                    and not re.search(r"\b(salary|salry|tankhwa|payroll|overtime)\b", question, re.I))
+    if att_question:
+        groups.add("attendance")
+        groups.discard("sql")   # run_sql on Attendance gives wrong counts for a day's attendance
     system = _system_prompt(groups) + page_rule + extra
     schemas = [] if chat_only else \
         tools.get_schemas(CORE_TOOLS + [t for g in groups for t in GROUP_TOOLS.get(g, [])])
@@ -565,6 +576,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
     checked = False
     asked_calc = False
     asked_web = False
+    asked_att = False
     nudged = False
     seen = {}
     try:
@@ -593,6 +605,20 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                         "CHECK before I see it: work out the scenario numbers with the calculate tool (current "
                         "values from the tool results as variables), then give the final answer with the table "
                         "| Item | Current | Scenario | Difference (%) |, in the same language as my question.")})
+                    continue
+                # attendance counts must come from attendance_summary (punches + attendance + leave)
+                if att_question and not asked_att and not any(t in used for t in ATT_TOOLS) and \
+                        any(s.get("name") == "attendance_summary" for s in schemas) and \
+                        time.time() - started < MAX_SECONDS - 15:
+                    asked_att = True
+                    calls.append({"tool": "attendance_check", "args": {}, "error": ""})
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({"role": "user", "content": (
+                        "CHECK before I see it: attendance (present / absent / late / on leave, department-wise, "
+                        "charts) must come from the attendance_summary tool (it counts machine punches, attendance "
+                        "and approved leave). Call attendance_summary now (with the date I asked about), then give "
+                        "the final answer from it, as a markdown table for a chart, in the same language as my "
+                        "question.")})
                     continue
                 # world facts must come from web_lookup (the AI's own memory is old)
                 if WEB_Q.search(question) and "web_lookup" not in used and not asked_web and \
