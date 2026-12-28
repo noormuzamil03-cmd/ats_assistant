@@ -1,7 +1,7 @@
 """Self-test for the ATS Assistant: asks many kinds of questions with the REAL AI and the REAL data,
 checks every answer automatically and writes a report.
 
-Run (takes about 15-25 minutes because of the free AI limit):
+Run (takes about 10-20 minutes because of the free AI limit):
     bench --site SITE execute ats_assistant.assistant.selftest.run
 Only some groups / a faster run:
     bench --site SITE execute ats_assistant.assistant.selftest.run --kwargs "{'only': 'counts,attendance', 'pause': 10}"
@@ -257,7 +257,7 @@ def _check(case, res, calls, seconds, t):
 
 # ---------------------------------------------------------------- run
 
-def run(only=None, pause=25, user="Administrator"):
+def run(only=None, pause=10, user="Administrator", retry_wait=20):
     from ats_assistant.assistant import api
 
     frappe.set_user(user)
@@ -298,8 +298,8 @@ def run(only=None, pause=25, user="Administrator"):
                                             or "busy" in cstr(res.get("answer")))
             if not limited or attempt:
                 break
-            print(f"      {cid}: free AI limit reached - waiting 60s and asking again ...")
-            time.sleep(60)
+            print(f"      {cid}: free AI limit reached - waiting {int(retry_wait)}s and asking again ...")
+            time.sleep(max(0, int(retry_wait)))
         secs = time.time() - t0
         frappe.db.commit()
         status, issues, warns = _check(case, res, calls, secs, t)

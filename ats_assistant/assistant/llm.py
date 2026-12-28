@@ -30,11 +30,11 @@ import time
 
 import frappe
 import requests
-from frappe.utils import cstr
+from frappe.utils import cint, cstr
 
 PRESETS = {
     "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-               "model": "gemini-3.8-flash"},
+               "model": "gemini-3.5-flash-lite"},
     "groq": {"base_url": "https://api.groq.com/openai/v1",
              "model": "openai/gpt-oss-120b"},
     "openai": {"base_url": "https://api.openai.com/v1", "model": ""},
@@ -199,7 +199,7 @@ def chat(system, messages, tools, fast=False):
                 _cache_set(_down_key(p), getattr(e, "wait", None) or 30)
             except LLMError as e:  # wrong key / model not found: rest it longer
                 errors.append(str(e))
-                _cache_set(_down_key(p), 300)
+                _cache_set(_down_key(p), cint(frappe.conf.get("ats_ai_error_rest") or 60))
         # every model said "busy": if one opens within a few seconds, wait once and ask again
         if attempt == 0:
             times = [_rest_until(p, need) for p in plist]
