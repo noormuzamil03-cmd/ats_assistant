@@ -148,7 +148,37 @@ def _filters(value):
             value = json.loads(value)
         except Exception:
             raise ToolError("filters must be a JSON object or a list like [[field, operator, value]].")
-    return _fix_between(value)
+    return _fix_between(_normal_filters(value))
+
+
+def _normal_filters(value):
+    """Shapes the AI sends -> what Frappe expects:
+    ["docstatus", "!=", 2]          -> [["docstatus", "!=", 2]]   (one filter without the outer list)
+    {"status": "Active"}            -> unchanged
+    [{"status": "Active"}, [...]]   -> the dict parts become [field, "=", value] rows
+    anything else (a number, text)  -> a clear error for the AI instead of a crash."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (list, tuple)):
+        value = list(value)
+        if value and isinstance(value[0], str) and len(value) in (2, 3, 4):
+            if len(value) == 2:
+                value = [[value[0], *value[1]] if isinstance(value[1], (list, tuple)) else [value[0], "=", value[1]]]
+            else:
+                value = [value]
+        out = []
+        for f in value:
+            if isinstance(f, dict):
+                out += [[k, "=", v] if not isinstance(v, (list, tuple)) else [k, *v] for k, v in f.items()]
+            elif isinstance(f, (list, tuple)) and len(f) >= 2:
+                if len(f) >= 3:
+                    out.append(list(f))
+                else:
+                    out.append([f[0], *f[1]] if isinstance(f[1], (list, tuple)) else [f[0], "=", f[1]])
+            else:
+                raise ToolError("Each filter must look like [field, operator, value], e.g. [[\"docstatus\", \"!=\", 2]].")
+        return out
+    raise ToolError("filters must be an object like {\"status\": \"Active\"} or a list like [[field, operator, value]].")
 
 
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?")
@@ -2063,7 +2093,10 @@ def run_tool(name, args):
     except ToolError as e:
         return json.dumps({"error": str(e)})
     except TypeError as e:
-        return json.dumps({"error": f"Wrong arguments for {name}: {e}"})
+        frappe.db.rollback()
+        frappe.log_error(title=f"ATS Assistant tool {name}", message=frappe.get_traceback())
+        return json.dumps({"error": f"Wrong arguments for {name}: {e}. Check the shape of every argument "
+                                    "(filters = [[field, operator, value]]) and try once more."})
     except frappe.PermissionError as e:
         msg = cstr(e).strip() or "Permission denied for this data."
         return json.dumps({"error": f"{msg[:200]} (if a field name may be wrong, call describe_doctype first)"})

@@ -357,6 +357,34 @@ def _user_text(question, history):
     return "\n".join(parts)[:20000].lower()
 
 
+def _when_busy(question, result, calls):
+    """Every AI model is busy (free limit): answer common questions straight from the ERP, otherwise save the
+    question and answer it by itself in a few minutes (it arrives in the chat). Never a dead end."""
+    from ats_assistant.assistant import offline
+
+    roman = text_lang(question) != "en"
+    frappe.local.ats_ai_datasets = []
+    try:
+        quick = offline.answer(question)
+    except Exception:
+        quick = None
+    if quick:
+        calls.append({"tool": "offline_answer", "args": {}, "error": ""})
+        note = ("_(AI abhi busy hai, is liye ye jawab seedha ERP se diya gaya hai.)_" if roman else
+                "_(The AI is busy, so this answer comes straight from the ERP.)_")
+        return {"answer": quick + "\n\n" + note, "tools": ["offline_answer"], "provider": "ERP (no AI)"}
+    minutes = offline.defer(question)
+    if minutes:
+        calls.append({"tool": "deferred", "args": {"minutes": minutes}, "error": ""})
+        msg = (f"AI abhi busy hai (free limit). Aap ka sawal mehfooz kar liya hai: jawab takreeban {minutes} minute "
+               "mein khud isi chat mein aa jayega (popup + bell). Dobara bhejne ki zaroorat nahi."
+               if roman else
+               f"The AI is busy right now (free limit). Your question is saved: the answer will arrive in this chat "
+               f"by itself in about {minutes} minutes (popup + bell). No need to send it again.")
+        return dict(result, answer=msg, deferred=1)
+    return result
+
+
 @frappe.whitelist()
 def ask(question: str, history: str | None = None, voice: str | int | None = None, rid: str | None = None,
         context: str | None = None):
@@ -373,6 +401,8 @@ def ask(question: str, history: str | None = None, voice: str | int | None = Non
     frappe.local.ats_ai_user_text = _user_text(question, history)
     page_rule, page_label = _page_context(context)
     result = _answer(question, history, calls, cstr(rid)[:40], page_rule)
+    if result.get("error") and result.get("busy"):
+        result = _when_busy(question, result, calls)
     if not result.get("error"):
         acts = getattr(frappe.local, "ats_ai_actions", None) or []
         if acts:
@@ -386,6 +416,7 @@ def ask(question: str, history: str | None = None, voice: str | int | None = Non
     if log_id:
         result["log"] = log_id
     result.pop("error_text", None)
+    result.pop("busy", None)
     return result
 
 
@@ -592,7 +623,8 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                     "in the same language as my question. If something was not found or is 0, say so.")})
             if time.time() - started > MAX_SECONDS:
                 return {"answer": "The AI service is busy right now (free limit). Please try again in a minute.",
-                        "tools": used, "provider": provider, "error": 1, "error_text": "Time limit reached"}
+                        "tools": used, "provider": provider, "error": 1, "error_text": "Time limit reached",
+                        "busy": True}
             _progress(rid, "Thinking")
             reply = llm.chat(system, messages, schemas)
             provider = (reply.get("provider", "") + " / " + reply.get("model", "")) if reply.get("provider") else provider
@@ -684,7 +716,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
         else:
             msg = ("AI service se jawab nahi aaya. Admin ko batayein (ATS AI Log mein wajah likhi hai)." if roman else
                    "The AI service did not answer. Please tell the admin (the reason is in ATS AI Log).")
-        return {"answer": msg, "tools": used, "error": 1, "provider": provider, "error_text": cstr(e)}
+        return {"answer": msg, "tools": used, "error": 1, "provider": provider, "error_text": cstr(e), "busy": busy}
 
 
 @frappe.whitelist()

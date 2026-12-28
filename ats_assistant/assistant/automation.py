@@ -34,6 +34,13 @@ file automatically (never say it is too long). No greetings, no questions, no "l
 """
 
 
+DEFERRED_RULE = """
+The user asked this a few minutes ago in the chat while the AI was busy; the answer now arrives in the chat by
+itself. Answer it normally and directly with the latest data (short, main answer first). Never ask anything back.
+"""
+DEFER_PREFIX = "⏳ "
+
+
 # ---------------------------------------------------------------- schedule
 
 def _seconds(value):
@@ -168,8 +175,9 @@ def run_one(name, manual=False):
                 for attempt in range(2):  # one retry if the free AI service is busy
                     frappe.local.ats_ai_datasets = []
                     calls, started = [], time.time()
-                    result = api._answer(doc.question, None, calls, None,
-                                         AUTOMATION_RULE.format(title=cstr(doc.title).replace('"', "'")))
+                    deferred = cstr(doc.title).startswith(DEFER_PREFIX)
+                    rule = DEFERRED_RULE if deferred else AUTOMATION_RULE.format(title=cstr(doc.title).replace('"', "'"))
+                    result = api._answer(doc.question, None, calls, None, rule)
                     audit.log(question=f"[Automation: {doc.title}] {doc.question}", answer=result.get("answer"),
                               calls=calls, provider=result.get("provider"), started=started,
                               error=result.get("error_text"))
@@ -181,6 +189,19 @@ def run_one(name, manual=False):
                 datasets = api.pick_datasets(answer, getattr(frappe.local, "ats_ai_datasets", None) or [])
                 if result.get("error"):
                     error = cstr(result.get("error_text") or answer)
+        if cstr(doc.title).startswith(DEFER_PREFIX):
+            # a question saved while the AI was busy: try again later (max 4 times), then remove it
+            if error and cint(doc.run_count) < 3 and not manual:
+                again = now_datetime() + timedelta(minutes=3 + 2 * cint(doc.run_count))
+                frappe.db.set_value(DOCTYPE, name, {"enabled": 1, "run_date": again.date(),
+                                                    "run_time": again.strftime("%H:%M:00"), "next_run": again,
+                                                    "run_count": cint(doc.run_count) + 1}, update_modified=False)
+                frappe.db.commit()
+                return
+            deliver(doc, user, answer, error, datasets)
+            frappe.delete_doc(DOCTYPE, name, ignore_permissions=True, force=True)
+            frappe.db.commit()
+            return
         email_ok = deliver(doc, user, answer, error, datasets)
         frappe.db.set_value(DOCTYPE, name, {
             "last_run": now_datetime(),
@@ -412,7 +433,8 @@ def _own(name_or_title):
     key = cstr(name_or_title).strip()
     fields = ["name", "title", "kind", "frequency", "run_time", "run_date", "weekday", "day_of_month",
               "enabled", "next_run", "last_run", "last_status", "question", "send_email", "email_to"]
-    rows = frappe.get_all(DOCTYPE, filters={"user": user}, fields=fields, order_by="creation asc")
+    rows = [r for r in frappe.get_all(DOCTYPE, filters={"user": user}, fields=fields, order_by="creation asc")
+            if not cstr(r.title).startswith(DEFER_PREFIX)]   # questions waiting for a busy AI are not automations
     if not key:
         return rows
     exact = [r for r in rows if r.name == key or cstr(r.title).lower() == key.lower()]

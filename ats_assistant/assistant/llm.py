@@ -171,8 +171,9 @@ def chat(system, messages, tools, fast=False):
     if fast:  # small job: a quick model first, the normal models stay as backup
         fm = cstr(frappe.conf.get("ats_ai_fast_model") or
                   ("llama-3.3-70b-versatile" if plist[0].provider == "groq" else "")).strip()
-        if fm and fm != plist[0].model:
-            plist = [frappe._dict(plist[0], model=fm)] + plist
+        have = _available_models(plist[0]) if plist[0].provider == "groq" else None
+        if fm and fm != plist[0].model and (have is None or fm in have):  # never a model this key lacks
+            plist = [frappe._dict(plist[0], model=fm)] + [x for x in plist if x.model != fm or x.provider != plist[0].provider]
     need = _estimate_tokens(system, messages, tools)
     max_wait = float(frappe.conf.get("ats_ai_max_wait") or 25)
     for attempt in range(2):
