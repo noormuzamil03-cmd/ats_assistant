@@ -150,15 +150,45 @@ def _safe_fields(meta, fields):
     return out
 
 
+def _decode(value, depth=0):
+    """Text that holds a list / object -> the real list / object, however the AI wrapped it:
+    JSON ('["a","=",1]'), JSON inside JSON ('"[\\"a\\", ...]"'), escaped quotes ('[\\"a\\", \\"=\\", 1]'),
+    Python style ("['a', '=', 1]"). Plain text (SQL-like) comes back unchanged. Lists / dicts are decoded inside."""
+    if depth > 4:
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_decode(x, depth + 1) for x in value]
+    if isinstance(value, dict):
+        return {k: _decode(v, depth + 1) for k, v in value.items()}   # keys stay text ('["a","=",1]' keys: see below)
+    if not isinstance(value, str):
+        return value
+    t = value.strip()
+    if not t or t[:1] not in "[{\"'\\":
+        return value
+    tries = [t]
+    if "\\\"" in t or "\\'" in t:
+        tries.append(t.replace('\\"', '"').replace("\\'", "'"))
+    for cand in tries:
+        try:
+            data = json.loads(cand)
+        except Exception:
+            try:
+                import ast
+
+                data = ast.literal_eval(cand)
+            except Exception:
+                continue
+        if isinstance(data, str) and data != value:
+            return _decode(data, depth + 1)
+        if isinstance(data, (list, tuple, dict)):
+            return _decode(list(data) if isinstance(data, tuple) else data, depth + 1)
+    return value
+
+
 def _filters(value):
     if not value:
         return {}
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except Exception:
-            pass   # SQL-like text such as "work_status != 'Completed'": _normal_filters reads it
-    return _fix_between(_normal_filters(value))
+    return _fix_between(_normal_filters(_decode(value)))
 
 
 OPERATORS = {"=", "!=", ">", "<", ">=", "<=", "like", "not like", "in", "not in", "between", "is", "timespan",
@@ -222,6 +252,9 @@ def _row(f):
 
 def _row_from_text(text):
     t = cstr(text).strip()
+    decoded = _decode(t)
+    if isinstance(decoded, list):
+        return _row(decoded)
     if t.startswith("["):
         try:
             return _row(json.loads(t))
@@ -250,8 +283,13 @@ def _split_and(text):
 def _text_rows(text):
     """Any filter text -> rows: '["a","=",1], ["b","=",2]' / "a != 1 and b = 2" / one row."""
     t = cstr(text).strip()
+    decoded = _decode(t)
+    if isinstance(decoded, (list, dict)):
+        return _normal_filters(decoded) if isinstance(decoded, list) else \
+            [[k, *v] if isinstance(v, list) and v and cstr(v[0]).lower() in OPERATORS else [k, "=", v]
+             for k, v in decoded.items()]
     if t.startswith("["):
-        for candidate in (t, "[" + t + "]"):
+        for candidate in (t, "[" + t + "]", "[" + t.replace('\\"', '"') + "]"):
             try:
                 data = json.loads(candidate)
             except Exception:
@@ -2254,8 +2292,9 @@ _SHORT = {
     "manage_automation": "Create / list / pause / resume / delete / run_now the user's scheduled questions and "
                          "reminders (results come in the chat, bell and email if asked).",
 }
-_FILTERS_SCHEMA["description"] = ("Filters like {\"status\": \"Active\", \"date\": [\">=\", \"2026-10-01\"]}; "
-                                  "operators = != > < >= <= like in between is")
+_FILTERS_SCHEMA["description"] = ("A real JSON list (not text) of [field, operator, value] rows, e.g. "
+                                  "[[\"docstatus\",\"!=\",2],[\"date\",\"between\",[\"2026-12-01\",\"2026-12-31\"]]]. "
+                                  "Operators = != > < >= <= like in between is")
 for _s in SCHEMAS:
     if _s["name"] in _SHORT:
         _s["description"] = _SHORT[_s["name"]]
