@@ -805,7 +805,17 @@ def _resolve_names(doctype, text):
     if words:
         return words
     if len(low) >= 4:
-        return [r.name for r in rows if any(low in x for x in labels(r))]
+        part = [r.name for r in rows if any(low in x for x in labels(r))]
+        if part:
+            return part
+    # short forms: "HR" -> "Human Resources", "IT" -> "Information Technology", "QC" -> "Quality Control"
+    if 2 <= len(low) <= 5 and " " not in low:
+        def initials(x):
+            ws = [w for w in re.findall(r"[a-z]+", x.split(" - ")[0]) if w not in ("and", "of", "the")]
+            return "".join(w[0] for w in ws) if len(ws) >= 2 else ""
+        short = [r.name for r in rows if any(initials(x) == low for x in labels(r))]
+        if short:
+            return short
     return []
 
 

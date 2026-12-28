@@ -440,7 +440,9 @@ ROMAN_WORDS = set("""hai hain hy hn ha kya kia kitne kitna kitni kon kaun ka ki 
 nai aur ya ye yeh wo woh tha thi thay gaya gya gyi kar kr karo kro karein krein krna karna batao btao bataein btain
 aaj kal parson hafte mahine wala wali waly sab saare sary koi kuch kab kahan kese kaise mujhe hum hamare humare meri
 mera apna apni raha rha rahe rhy chahiye dein dena lena hoga hogi hua hui huay liye lye bhi bhai agar agr jab tak abhi
-log logon""".split())
+log logon do dein dena dikhao dikha wale wali walay sirf chahiye chaiye bhejo bhej hon ho jo""".split())
+# words that only Roman Urdu uses (English never does): one of them in a short question is enough
+ROMAN_ONLY = ROMAN_WORDS - {"do", "main", "log", "ho", "jo", "ya", "bhai"}
 
 
 def _words(text):
@@ -459,6 +461,8 @@ def text_lang(text):
     words = _words(raw)
     hits = sum(1 for w in words if w in ROMAN_WORDS)
     if hits >= 2 or (words and hits / len(words) >= 0.2):
+        return "roman"
+    if words and len(words) <= 10 and any(w in ROMAN_ONLY for w in words):
         return "roman"
     return "en"
 
