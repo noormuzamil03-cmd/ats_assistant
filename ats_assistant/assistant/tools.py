@@ -246,6 +246,8 @@ def _normal_filters(value):
     ["date", "between", "2026-01-01", "2026-01-31"]  between with two loose dates
     Anything else -> a clear error for the AI (never a crash)."""
     if isinstance(value, dict):
+        if any(cstr(k).strip().startswith("[") for k in value):   # {'["a","=",1]': ...} -> rows
+            return [_row_from_text(k) if cstr(k).strip().startswith("[") else [k, "=", v] for k, v in value.items()]
         out = {}
         for k, v in value.items():
             if isinstance(v, str) and SQLISH.match(f"{k} {v}") and re.match(r"^\s*(!=|<>|>=|<=|>|<|not |like |is |in )",
@@ -265,8 +267,28 @@ def _normal_filters(value):
     value = list(value)
     if not value:
         return []
+    # every item is a row written as text: ['["work_status","!=","Completed"]', "docstatus != 2"]
+    def row_text(x):
+        x = cstr(x).strip() if isinstance(x, str) else ""
+        return x.startswith(("[", "{")) or (len(x.split()) >= 2 and bool(SQLISH.match(x)))
+    if all(isinstance(x, str) and (row_text(x) or x.lower() in JOINERS) for x in value):
+        out = []
+        for x in value:
+            if x.lower() in JOINERS:
+                continue
+            if x.strip().startswith("{"):
+                try:
+                    out += _normal_filters([json.loads(x)])
+                    continue
+                except ToolError:
+                    raise
+                except Exception:
+                    pass
+            out.append(_row_from_text(x))
+        return out
     # one row without the outer list: ["status", ["in", [...]]] / ["Work Order Slip", "docstatus", "!=", 2]
-    if isinstance(value[0], str) and " " not in value[0].strip() and 2 <= len(value) <= 4 \
+    if isinstance(value[0], str) and " " not in value[0].strip() and not value[0].strip().startswith(("[", "{")) \
+            and 2 <= len(value) <= 4 \
             and not any(cstr(x).lower() in JOINERS for x in value if not isinstance(x, (list, tuple, dict))):
         return [_row(value)]
     # one flat list: split it into rows at "and"
