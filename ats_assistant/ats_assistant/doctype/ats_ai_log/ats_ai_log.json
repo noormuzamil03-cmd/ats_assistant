@@ -21,7 +21,10 @@
   "error",
   "section_t",
   "tools_used",
-  "tool_calls"
+  "tool_calls",
+  "section_f",
+  "feedback",
+  "feedback_note"
  ],
  "fields": [
   {
@@ -128,12 +131,32 @@
    "fieldtype": "Code",
    "options": "JSON",
    "read_only": 1
+  },
+  {
+   "fieldname": "section_f",
+   "label": "Feedback",
+   "fieldtype": "Section Break"
+  },
+  {
+   "fieldname": "feedback",
+   "label": "Feedback",
+   "fieldtype": "Select",
+   "options": "\nGood\nBad",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "feedback_note",
+   "label": "What was wrong",
+   "fieldtype": "Small Text",
+   "read_only": 1
   }
  ],
  "in_create": 1,
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-10-16 12:00:00.000000",
+ "modified": "2026-10-20 11:30:00.000000",
  "modified_by": "Administrator",
  "module": "ATS Assistant",
  "name": "ATS AI Log",

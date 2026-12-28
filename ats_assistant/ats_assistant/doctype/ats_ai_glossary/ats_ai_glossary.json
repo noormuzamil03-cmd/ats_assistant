@@ -1,0 +1,67 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "hash",
+ "creation": "2026-10-20 11:30:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "term",
+  "meaning",
+  "enabled"
+ ],
+ "fields": [
+  {
+   "fieldname": "term",
+   "label": "Word / Short Name",
+   "fieldtype": "Data",
+   "reqd": 1,
+   "in_list_view": 1,
+   "bold": 1,
+   "description": "What people say or type, e.g. CP, WOS, plant, kharab machine"
+  },
+  {
+   "fieldname": "meaning",
+   "label": "Meaning",
+   "fieldtype": "Small Text",
+   "reqd": 1,
+   "in_list_view": 1,
+   "description": "What it means in this ERP, e.g. Department CONCRETE PLANT - NSA"
+  },
+  {
+   "fieldname": "enabled",
+   "label": "Enabled",
+   "fieldtype": "Check",
+   "default": "1",
+   "in_list_view": 1
+  }
+ ],
+ "links": [],
+ "modified": "2026-10-20 11:30:00.000000",
+ "modified_by": "Administrator",
+ "module": "ATS Assistant",
+ "name": "ATS AI Glossary",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "delete": 1,
+   "report": 1,
+   "export": 1
+  },
+  {
+   "role": "AI Assistant User",
+   "read": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "term",
+ "search_fields": "meaning",
+ "track_changes": 1,
+ "naming_rule": "Random"
+}

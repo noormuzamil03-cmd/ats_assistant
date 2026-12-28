@@ -1,8 +1,9 @@
 """Voice for the ATS Assistant.
 
 Speech to text : Groq Whisper (free tier) - uses the Groq key already set for the chat.
-Text to speech : the answer is rewritten as a short spoken Urdu text by the chat AI,
-                 then read by Microsoft Edge's free neural Urdu voice (python package edge-tts).
+Text to speech : the SAME words as the written answer are spoken (tables are read row by row).
+                 Roman Urdu is only re-written in Urdu script (word for word) so the Urdu voice reads it
+                 correctly, then Microsoft Edge's free neural voice reads it (python package edge-tts).
                  If that is not available, the browser's own voice is used.
 
 Optional site_config settings:
@@ -43,28 +44,90 @@ the way Pakistanis type it on WhatsApp. Keep English words in English (present, 
 employee, IT, HR, salary slip, overtime). Keep the meaning exactly; do not answer the question.
 Return only the converted text."""
 
-SPEECH_PROMPT_EN = """You turn an ERP assistant's written answer into what should be SPOKEN to the user, in English.
-Keep it short: at most 3 or 4 sentences. Main answer first. For tables or long lists say how many items there
-are and name only the first 2-3. No markdown, links, record IDs or emojis. Return only the text to speak."""
-
 ROMAN_WORDS = {"hai", "hain", "ka", "ki", "ke", "mein", "main", "nahi", "nahin", "aap", "kya", "kitne", "kitna",
                "se", "ko", "ho", "tha", "thi", "aur", "bhi", "ye", "yeh", "wo", "woh", "raha", "rahi", "gaya",
                "karein", "kar", "hoon", "hun", "log", "sab", "abhi", "aaj", "kal", "shukriya", "theek", "kaise"}
 
-SPEECH_PROMPT = """You turn an ERP assistant's written answer into what should be SPOKEN to the user.
-Rules:
-- Write in natural Pakistani Urdu, in Urdu script.
-- Keep it short: at most 3 or 4 sentences.
-- Give the main answer first. For tables or long lists, say how many items there are and mention only
-  the first few (2-3) by name.
-- Write numbers as digits. Write dates like 15 October.
-- Keep common English ERP words (work order, attendance, salary slip, department, overtime) but write
-  them in Urdu script.
-- No markdown, no links, no record IDs unless they are the answer, no emojis.
-Return ONLY a JSON object with two keys:
-  "ur": the text in Urdu script,
-  "hi": exactly the same spoken words written in Devanagari (Hindustani pronunciation), used as a backup voice.
-No other text."""
+
+SCRIPT_PROMPT = """Re-write the user's Roman Urdu text in {script}, WORD FOR WORD, for a text-to-speech voice.
+Same words in the same order: do NOT summarise, translate, add or drop anything. English words (work order,
+attendance, department, overtime, salary, IT, HR ...) are written as they are pronounced. Keep numbers as digits.
+Return ONLY the re-written text."""
+CHUNK_CHARS = 220  # the first piece is short so the voice starts quickly
+
+VOICES = {  # what the chat window may ask for -> (Urdu / Hindi voice, English voice)
+    "uzma": ("ur-PK-UzmaNeural", "en-US-AvaNeural"),
+    "asad": ("ur-PK-AsadNeural", "en-US-AndrewNeural"),
+    "gul": ("ur-IN-GulNeural", "en-US-EmmaNeural"),
+    "salman": ("ur-IN-SalmanNeural", "en-US-BrianNeural"),
+    "swara": ("hi-IN-SwaraNeural", "en-IN-NeerjaNeural"),
+    "madhur": ("hi-IN-MadhurNeural", "en-IN-PrabhatNeural"),
+}
+
+
+def _speech_source(text):
+    """The written answer as plain sentences with the SAME words (no AI): markdown removed,
+    links -> their text, tables read row by row ("IT: Absent 3, Present 28.")."""
+    english = _is_english(text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cstr(text))
+    out, table = [], []
+
+    def flush():
+        if not table:
+            return
+        rows = [[c.strip() for c in r.strip().strip("|").split("|")] for r in table]
+        rows = [r for r in rows if not all(re.fullmatch(r":?-{2,}:?", c or "-") for c in r)]
+        head, body = (rows[0], rows[1:]) if len(rows) > 1 else ([], rows)
+        for r in body[:8]:
+            parts = [re.sub(r"\s+-\s+[A-Z]{2,6}$", "", r[0])] if r else []  # "IT - ATS" -> "IT"
+            for i, c in enumerate(r[1:], 1):
+                if c:
+                    parts.append((head[i] + " " if i < len(head) and head[i] else "") + c)
+            out.append(", ".join(parts) + ".")
+        if len(body) > 8:
+            out.append(f"and {len(body) - 8} more." if english else f"aur {len(body) - 8} mazeed.")
+        table.clear()
+
+    for line in text.splitlines():
+        if re.match(r"^\s*\|", line):
+            table.append(line)
+            continue
+        flush()
+        line = re.sub(r"[*_`#>]", "", line).strip(" -•\t")
+        line = re.sub(r"^\d+\.\s+", "", line)
+        if line and not re.fullmatch(r"-{3,}", line):
+            out.append(line if re.search(r"[.!?۔:]$", line) else line + ".")
+    flush()
+    return " ".join(out)[:1800], english
+
+
+def _to_script(text, devanagari=False):
+    """Roman Urdu -> Urdu script (or Devanagari for the Hindustani voices), same words, using the quick model."""
+    if not devanagari and re.search(r"[\u0600-\u06FF]", text) and not re.search(r"[a-zA-Z]{3,}", text):
+        return text
+    try:
+        prompt = SCRIPT_PROMPT.format(script="Devanagari (Hindi letters)" if devanagari else "Urdu script")
+        reply = llm.chat(prompt, [{"role": "user", "content": text}], [], fast=True)
+        out = cstr(reply.get("text")).strip().strip('"')
+        if out:
+            return out[:2500]
+    except Exception as e:
+        frappe.log_error(title="ATS Assistant speech script", message=cstr(e))
+    return text
+
+
+def _chunks(text):
+    """Split into sentence pieces: the first one short (voice starts fast), the rest up to ~600 characters."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?۔])\s+", text) if p.strip()]
+    out, cur, limit = [], "", CHUNK_CHARS
+    for p in parts:
+        if cur and len(cur) + len(p) > limit:
+            out.append(cur)
+            cur, limit = "", 600
+        cur = (cur + " " + p).strip()
+    if cur:
+        out.append(cur)
+    return out or [text]
 
 
 def _conf(key, default=None):
@@ -148,25 +211,13 @@ def _to_roman(text):
     if not text or not re.search(r"[\u0600-\u06FF\u0900-\u097F]", text) or str(_conf("ats_ai_stt_roman", 1)) == "0":
         return text
     try:
-        reply = llm.chat(ROMAN_PROMPT, [{"role": "user", "content": text}], [])
+        reply = llm.chat(ROMAN_PROMPT, [{"role": "user", "content": text}], [], fast=True)
         roman = cstr(reply.get("text")).strip().strip('"')
         return roman or text
     except Exception as e:
         frappe.log_error(title="ATS Assistant voice (roman)", message=cstr(e))
         return text
 
-
-def _plain(text):
-    """Markdown answer -> plain text (used when the AI rewrite is not available)."""
-    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
-    lines = []
-    for line in text.splitlines():
-        if re.match(r"^\s*\|", line):
-            continue
-        line = re.sub(r"[*_`#>|]", "", line).strip(" -•")
-        if line:
-            lines.append(line)
-    return " ".join(lines)[:600]
 
 
 def _is_english(text):
@@ -179,35 +230,6 @@ def _is_english(text):
     hits = sum(1 for w in words if w in ROMAN_WORDS)
     return hits < 2 and hits / len(words) < 0.08
 
-
-def _spoken_english(text):
-    try:
-        reply = llm.chat(SPEECH_PROMPT_EN, [{"role": "user", "content": text}], [])
-        spoken = cstr(reply.get("text")).strip()
-        if spoken:
-            return spoken[:1500]
-    except Exception as e:
-        frappe.log_error(title="ATS Assistant speech text", message=cstr(e))
-    return _plain(text)
-
-
-def _spoken_text(text):
-    """-> (Urdu script text, Devanagari text). Falls back to the plain answer."""
-    try:
-        reply = llm.chat(SPEECH_PROMPT, [{"role": "user", "content": text}], [])
-        raw = cstr(reply.get("text")).strip()
-        match = re.search(r"\{.*\}", raw, re.S)
-        if match:
-            data = json.loads(match.group(0))
-            ur, hi = cstr(data.get("ur")).strip(), cstr(data.get("hi")).strip()
-            if ur:
-                return ur[:1500], hi[:1500]
-        if raw:
-            return raw[:1500], ""
-    except Exception as e:
-        frappe.log_error(title="ATS Assistant speech text", message=cstr(e))
-    plain = _plain(text)
-    return plain, ""
 
 
 def _edge_tts(text, voice=None):
@@ -224,40 +246,60 @@ def _edge_tts(text, voice=None):
     return bytes(audio)
 
 
+def _prepare(text, choice):
+    """Text to speak (same words as the answer), split into pieces. Cached for an hour."""
+    key = "ats_ai_tts_prep:" + hashlib.md5((text + "|" + choice + "|" + cstr(_conf("ats_ai_tts_voice"))).encode()).hexdigest()
+    prep = frappe.cache().get_value(key)
+    if prep:
+        return prep
+    source, english = _speech_source(text)
+    if english:
+        voice_name = VOICES[choice][1] if choice else _conf("ats_ai_tts_voice_en", "en-US-AvaNeural")
+        spoken, lang = source, "en-US"
+    else:
+        voice_name = VOICES[choice][0] if choice else _conf("ats_ai_tts_voice", "ur-PK-UzmaNeural")
+        hindi = voice_name.startswith("hi-")
+        spoken, lang = _to_script(source, devanagari=hindi), ("hi-IN" if hindi else "ur-PK")
+    prep = {"chunks": _chunks(spoken), "voice": voice_name, "lang": lang, "english": english}
+    frappe.cache().set_value(key, prep, expires_in_sec=3600)
+    return prep
+
+
 @frappe.whitelist()
-def speak(text: str):
-    """Answer text -> {spoken: Urdu text, audio: mp3 data URL or None}."""
+def speak(text: str, voice: str | None = None, part: str | int | None = 0):
+    """Answer text -> speech of the SAME words, piece by piece (part 0, 1, 2 ...), so playback starts quickly.
+    Returns {audio (mp3 data URL or None), spoken, part, parts, lang, engine}."""
     _allowed()
-    text = cstr(text).strip()[:4000]
+    text = cstr(text).strip()[:6000]
     if not text:
         return {}
-
-    cache_key = "ats_ai_tts:" + hashlib.md5(
-        (text + cstr(_conf("ats_ai_tts_voice"))).encode()).hexdigest()
-    cached = frappe.cache().get_value(cache_key)
-    if cached:
-        return cached
-
-    _rate_limit()
-    english = _is_english(text)
-    if english:
-        spoken, spoken_hi, lang = _spoken_english(text), "", "en-US"
-        voice = _conf("ats_ai_tts_voice_en", "en-US-AriaNeural")
-    else:
-        (spoken, spoken_hi), lang = _spoken_text(text), "ur-PK"
-        voice = _conf("ats_ai_tts_voice", "ur-PK-UzmaNeural")
-    audio = None
-    engine = "browser"
-    if _conf("ats_ai_tts_engine", "edge") == "edge":
+    choice = cstr(voice).strip().lower()
+    if choice not in VOICES:
+        choice = ""
+    part = max(0, int(part or 0))
+    if part == 0:
+        _rate_limit()
+    prep = _prepare(text, choice)
+    chunks = prep["chunks"]
+    if part >= len(chunks):
+        return {"part": part, "parts": len(chunks)}
+    piece = chunks[part]
+    akey = "ats_ai_tts_audio:" + hashlib.md5((piece + prep["voice"] + cstr(_conf("ats_ai_tts_rate"))).encode()).hexdigest()
+    audio = frappe.cache().get_value(akey)
+    engine = "edge" if audio else "browser"
+    if not audio and _conf("ats_ai_tts_engine", "edge") == "edge":
         try:
-            mp3 = _edge_tts(spoken, voice)
+            try:
+                mp3 = _edge_tts(piece, prep["voice"])
+            except Exception:
+                if prep["voice"] in ("ur-PK-UzmaNeural", "en-US-AriaNeural"):
+                    raise
+                mp3 = _edge_tts(piece, "en-US-AriaNeural" if prep["english"] else "ur-PK-UzmaNeural")
             if mp3:
                 audio = "data:audio/mpeg;base64," + base64.b64encode(mp3).decode()
                 engine = "edge"
+                frappe.cache().set_value(akey, audio, expires_in_sec=3600)
         except Exception as e:
             frappe.log_error(title="ATS Assistant voice (edge-tts)", message=cstr(e))
-
-    result = {"spoken": spoken, "spoken_hi": spoken_hi, "audio": audio, "engine": engine, "lang": lang}
-    if audio:
-        frappe.cache().set_value(cache_key, result, expires_in_sec=3600)
-    return result
+    return {"audio": audio, "spoken": piece, "spoken_all": " ".join(chunks), "part": part, "parts": len(chunks),
+            "lang": prep["lang"], "engine": engine}

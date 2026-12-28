@@ -15,8 +15,10 @@ from frappe.utils import add_days, cint, cstr, flt, get_datetime, getdate, nowda
 
 MAX_ROWS = 100         # rows sent back to the AI per call
 MAX_SCAN = 100000      # rows scanned for counts / sums
-MAX_RESULT_CHARS = 6000
-FULL_LIMIT = 2000      # rows kept for the chat's "View all" / Excel buttons (never sent to the AI)
+MAX_RESULT_CHARS = 4000
+FULL_LIMIT = 20000     # rows kept for the chat's "View all" / Excel buttons (never sent to the AI)
+CHAT_ROWS = 500        # rows sent to the browser with the answer; the rest is loaded on "View all" / Excel
+DATASET_HOURS = 48     # how long the complete list stays available for View all / Excel
 
 # Never readable through the assistant (system / security data)
 BLOCKED_DOCTYPES = {
@@ -145,7 +147,77 @@ def _filters(value):
             value = json.loads(value)
         except Exception:
             raise ToolError("filters must be a JSON object or a list like [[field, operator, value]].")
-    return value
+    return _fix_between(value)
+
+
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?")
+
+
+def _two_ends(v):
+    """'between' needs exactly [from, to]: repair "2026-10-12 to 2026-10-18", one date, or 3+ values."""
+    if isinstance(v, str):
+        found = DATE_RE.findall(v)
+        return [found[0], found[-1]] if found else v
+    if isinstance(v, (list, tuple)):
+        flat = []
+        for x in v:
+            flat.extend(_two_ends(x) if isinstance(x, (list, tuple)) else [x])
+        flat = [x for x in flat if x not in (None, "")]
+        if len(flat) == 1:
+            return [flat[0], flat[0]]
+        if len(flat) > 2:
+            return [flat[0], flat[-1]]
+        return flat
+    return v
+
+
+def _fix_between(filters):
+    try:
+        if isinstance(filters, dict):
+            for k, v in list(filters.items()):
+                if isinstance(v, (list, tuple)) and len(v) >= 2 and cstr(v[0]).lower() == "between":
+                    filters[k] = ["between", _two_ends(list(v[1:]) if len(v) > 2 else v[1])]
+        elif isinstance(filters, list):
+            for i, f in enumerate(filters):
+                if isinstance(f, (list, tuple)):
+                    f = list(f)
+                    for j in (1, 2):
+                        if len(f) > j + 1 and cstr(f[j]).lower() == "between":
+                            f = f[:j + 1] + [_two_ends(f[j + 1:] if len(f) > j + 2 else f[j + 1])]
+                            break
+                    filters[i] = f
+    except Exception:
+        pass
+    return filters
+
+
+STANDARD_FIELDS = {"name", "creation", "modified", "modified_by", "owner", "docstatus", "idx", "parent",
+                   "parenttype", "parentfield", "_assign", "_user_tags", "_comments", "_liked_by"}
+
+
+def _check_filters(meta, filters):
+    """Every filter field must exist; otherwise say which fields are close (Frappe would only say
+    'permission denied', which misleads the AI)."""
+    import difflib
+
+    items = []
+    if isinstance(filters, dict):
+        items = list(filters.keys())
+    elif isinstance(filters, list):
+        for f in filters:
+            if isinstance(f, (list, tuple)) and f:
+                items.append(f[1] if len(f) >= 4 else f[0])
+    for field in items:
+        field = cstr(field).strip()
+        if not field or "." in field or "`" in field or field in STANDARD_FIELDS or meta.has_field(field):
+            continue
+        names = [d.fieldname for d in meta.fields if d.fieldtype not in LAYOUT_TYPES]
+        labels = {cstr(d.label).lower(): d.fieldname for d in meta.fields if d.label}
+        close = difflib.get_close_matches(field, names, n=4, cutoff=0.5)
+        close += [labels[x] for x in difflib.get_close_matches(field.lower(), list(labels), n=3, cutoff=0.5)]
+        hint = ("Similar fields: " + ", ".join(dict.fromkeys(close)) + ". ") if close else ""
+        raise ToolError(f"'{field}' is not a field of {meta.name}. {hint}"
+                        f"Call describe_doctype('{meta.name}') to see the real fields, then try again.")
 
 
 def _jsonable(value):
@@ -157,22 +229,39 @@ def _label(key):
     return key if (" " in key or key[:1].isupper()) else key.replace("_", " ").title()
 
 
-def offer(title, rows, columns=None):
-    """Keep the complete rows of a result for the chat's 'View all' / Excel buttons."""
+def offer(title, rows, columns=None, doctype=None):
+    """Keep the complete rows of a result for the chat's 'View all' / Excel buttons.
+    The whole list is kept on the server (cache, 48 h); the browser gets the first rows + an id."""
     try:
         if not rows:
             return
-        if columns is None:
-            columns = list(dict.fromkeys(k for r in rows[:50] for k in r.keys()))
-        data = [[r.get(c) for c in columns] for r in rows[:FULL_LIMIT]]
         store = getattr(frappe.local, "ats_ai_datasets", None)
         if store is None:
             return
-        store.append({"title": cstr(title)[:80], "columns": [_label(c) for c in columns],
-                      "rows": _jsonable(data), "total": len(rows)})
-        del store[:-4]
+        if columns is None:
+            columns = list(dict.fromkeys(k for r in rows[:50] for k in r.keys()))
+        data = _jsonable([[r.get(c) for c in columns] for r in rows[:FULL_LIMIT]])
+        labels = [_label(c) for c in columns]
+        ds_id = frappe.generate_hash(length=12)
+        link_col = None
+        if doctype and "name" in columns:
+            link_col = columns.index("name")
+        full = {"title": cstr(title)[:80], "columns": labels, "rows": data, "total": len(rows),
+                "doctype": doctype or "", "link_col": link_col, "user": frappe.session.user}
+        frappe.cache().set_value(f"ats_ai_ds:{ds_id}", full, expires_in_sec=DATASET_HOURS * 3600)
+        store.append({"id": ds_id, "title": full["title"], "columns": labels, "rows": data[:CHAT_ROWS],
+                      "total": len(rows), "kept": len(data), "doctype": doctype or "", "link_col": link_col})
+        del store[:-8]
     except Exception:
         pass
+
+
+def get_dataset(ds_id):
+    """The complete list behind an answer (only for the user who asked)."""
+    data = frappe.cache().get_value(f"ats_ai_ds:{cstr(ds_id)[:20]}")
+    if not data or data.get("user") != frappe.session.user:
+        return None
+    return data
 
 
 # ---------------- tools ----------------
@@ -226,12 +315,35 @@ def describe_doctype(doctype):
     }
 
 
+def _not_cancelled(meta, filters):
+    """Cancelled documents are not counted / listed unless the question filters on docstatus itself
+    (so 'total work orders' is the same in chat, automations and the list view)."""
+    if not meta.is_submittable or meta.istable:
+        return filters, False
+    if "cancel" in json.dumps(filters, default=str).lower():
+        return filters, False   # the question is about cancelled records (e.g. workflow state "Cancelled")
+    if isinstance(filters, dict):
+        if "docstatus" in filters:
+            return filters, False
+        return dict(filters, docstatus=["!=", 2]), True
+    if isinstance(filters, list):
+        if any((isinstance(f, (list, tuple)) and len(f) >= 2 and "docstatus" in (f[0], f[1])) for f in filters):
+            return filters, False
+        return list(filters) + [["docstatus", "!=", 2]], True
+    return filters, False
+
+
 def query_records(doctype, filters=None, fields=None, order_by=None, limit=20, parent_doctype=None):
     meta = _check_doctype(doctype, parent_doctype)
     if meta.issingle:
         return get_document(meta.name, meta.name)
     fields = _safe_fields(meta, fields or ["name"]) or ["name"]
     filters = _filters(filters)
+    _check_filters(meta, filters)
+    if not parent_doctype:
+        filters, skipped = _not_cancelled(meta, filters)
+    else:
+        skipped = False
     limit = max(1, min(cint(limit) or 20, MAX_ROWS))
     kwargs = {"filters": filters}
     if parent_doctype:
@@ -242,9 +354,11 @@ def query_records(doctype, filters=None, fields=None, order_by=None, limit=20, p
     rows = full[:limit]
     total = len(full) if len(full) < FULL_LIMIT else \
         len(frappe.get_list(meta.name, pluck="name", limit_page_length=MAX_SCAN, **kwargs))
-    offer(meta.name, full)
-    return {"doctype": meta.name, "total_matching": total, "returned": len(rows),
-            "rows": _jsonable(rows)}
+    offer(meta.name, full, doctype=meta.name)
+    out = {"doctype": meta.name, "total_matching": total, "returned": len(rows), "rows": _jsonable(rows)}
+    if skipped:
+        out["note"] = "Cancelled records are not included (say 'cancelled not counted' only if it matters)."
+    return out
 
 
 def aggregate(doctype, function="count", field=None, filters=None, group_by=None,
@@ -260,8 +374,12 @@ def aggregate(doctype, function="count", field=None, filters=None, group_by=None
     fields = list(dict.fromkeys(["name"] + want))
 
     kwargs = {"filters": _filters(filters)}
+    _check_filters(meta, kwargs["filters"])
+    skipped = False
     if parent_doctype:
         kwargs["parent_doctype"] = parent_doctype
+    else:
+        kwargs["filters"], skipped = _not_cancelled(meta, kwargs["filters"])
     rows = frappe.get_list(meta.name, fields=fields, limit_page_length=MAX_SCAN, **kwargs)
 
     def calc(items):
@@ -278,6 +396,8 @@ def aggregate(doctype, function="count", field=None, filters=None, group_by=None
 
     result = {"doctype": meta.name, "function": function, "field": field,
               "rows_scanned": len(rows), "value": calc(rows)}
+    if skipped:
+        result["note"] = "Cancelled records are not included."
     if len(rows) >= MAX_SCAN:
         result["warning"] = f"Only the first {MAX_SCAN} rows were scanned; add filters for an exact answer."
     if group_by:
@@ -569,9 +689,14 @@ def run_sql(query, limit=50):
         q = f"{q} LIMIT {limit}"
     timeout = max(1, cint(frappe.conf.get("ats_ai_sql_timeout") or 15))
 
+    # Frappe always keeps a transaction open, so "SET TRANSACTION READ ONLY" fails (1568). Instead a new
+    # read-only transaction is started (the query is SELECT-only anyway; this is a second safety net).
     frappe.db.rollback()
     try:
-        frappe.db.sql("SET TRANSACTION READ ONLY")
+        try:
+            frappe.db.sql("START TRANSACTION READ ONLY")
+        except Exception:
+            frappe.db.rollback()
         rows = frappe.db.sql(f"SET STATEMENT max_statement_time={timeout} FOR {q}", as_dict=True)
     except Exception as e:
         raise ToolError(f"SQL error: {cstr(e)[:300]}")
@@ -683,7 +808,7 @@ def web_lookup(query, lang="en"):
     query = cstr(query).strip()[:200]
     if len(query) < 2:
         raise ToolError("Give a search text.")
-    lang = "ur" if cstr(lang).strip().lower() == "ur" else "en"
+    lang = "en"  # English Wikipedia only: the Urdu one is often years out of date (old office holders)
     url = WIKI_API.format(lang=lang)
     headers = {"User-Agent": "ATS-Assistant/1.0 (ERP chat assistant)"}
     try:
@@ -737,8 +862,17 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
     resolved = {}
     for field, doctype, value in (("department", "Department", department), ("branch", "Branch", branch)):
         if value:
-            names = _resolve_names(doctype, value)
+            try:
+                names = _resolve_names(doctype, value)
+            except ToolError:
+                if doctype != "Designation":
+                    raise
+                names = []
             if not names:
+                if doctype == "Designation":
+                    resolved["not_found"] = (f"No designation '{value}' in this ERP: these are COMPANY averages. "
+                                             "Use 'Avg ... per employee' for the new staff and say so.")
+                    continue
                 raise ToolError(f"No {doctype} matches '{value}'.")
             filters[field] = ["in", names]
             resolved[field] = names
@@ -906,8 +1040,17 @@ def missing_checkout(date=None, from_date=None, to_date=None, department=None, b
     resolved = {}
     for field, doctype, value in (("department", "Department", department), ("branch", "Branch", branch)):
         if value:
-            names = _resolve_names(doctype, value)
+            try:
+                names = _resolve_names(doctype, value)
+            except ToolError:
+                if doctype != "Designation":
+                    raise
+                names = []
             if not names:
+                if doctype == "Designation":
+                    resolved["not_found"] = (f"No designation '{value}' in this ERP: these are COMPANY averages. "
+                                             "Use 'Avg ... per employee' for the new staff and say so.")
+                    continue
                 raise ToolError(f"No {doctype} matches '{value}'.")
             filters[field] = ["in", names]
             resolved[field] = names
@@ -1023,11 +1166,484 @@ def missing_checkout(date=None, from_date=None, to_date=None, department=None, b
     return _jsonable(result)
 
 
+# ---------------- what-if (read-only calculations) ----------------
+
+PAYROLL_FIELDS = {  # Salary Slip field -> label (only the ones that exist on this site are used)
+    "gross_pay": "Gross Pay", "net_pay": "Net Pay", "total_deduction": "Total Deduction",
+    "custom_overtime_amount": "Overtime Amount", "custom_overtime_hours": "Overtime Hours",
+    "custom_allowance": "Allowance", "custom_income_tax_amount": "Income Tax",
+    "custom_less_duty_hours_amount": "Less Duty Hours Amount", "payment_days": "Payment Days",
+}
+RATE_FIELDS = {"custom_overtime_rate": "Avg Overtime Rate", "custom_per_day_rate": "Avg Per Day Rate",
+               "custom_duty_hours": "Avg Duty Hours"}
+
+
+def payroll_baseline(month=None, department=None, branch=None, designation=None, employment_type=None,
+                     group_by=None):
+    """Current salary numbers (from submitted salary slips) to base a what-if calculation on."""
+    if not _allow_salary() and not _allow_sensitive():
+        raise ToolError("Salary data is closed for the assistant on this site.")
+    if not _readable("Salary Slip"):
+        raise ToolError("You do not have permission to read salary slips.")
+    meta = frappe.get_meta("Salary Slip")
+    filters = {"docstatus": 1}
+    if month:
+        m = getdate(cstr(month)[:7] + "-01")
+    else:
+        last = frappe.get_list("Salary Slip", filters={"docstatus": 1}, pluck="start_date",
+                               order_by="start_date desc", limit_page_length=1)
+        if not last:
+            return _employee_pay_baseline(department, branch, designation, employment_type, group_by)
+        m = getdate(last[0]).replace(day=1)
+    end = add_days(getdate(f"{m.year + (m.month == 12)}-{(m.month % 12) + 1:02d}-01"), -1)
+    filters["start_date"] = ["between", [m, end]]
+    resolved = {}
+    for field, doctype, value in (("department", "Department", department), ("branch", "Branch", branch),
+                                  ("designation", "Designation", designation)):
+        if value:
+            try:
+                names = _resolve_names(doctype, value)
+            except ToolError:
+                if doctype != "Designation":
+                    raise
+                names = []
+            if not names:
+                if doctype == "Designation":
+                    resolved["not_found"] = (f"No designation '{value}' in this ERP: these are COMPANY averages. "
+                                             "Use 'Avg ... per employee' for the new staff and say so.")
+                    continue
+                raise ToolError(f"No {doctype} matches '{value}'.")
+            if meta.has_field(field):
+                filters[field] = ["in", names]
+                resolved[field] = names
+    sums = [f for f in PAYROLL_FIELDS if meta.has_field(f)]
+    rates = [f for f in RATE_FIELDS if meta.has_field(f)]
+    extra = [f for f in ("department", "designation", "branch", "employee") if meta.has_field(f)]
+    slips = frappe.get_list("Salary Slip", filters=filters, fields=["name"] + extra + sums + rates,
+                            limit_page_length=MAX_SCAN)
+    if employment_type:
+        types = {e.name: cstr(e.employment_type).lower() for e in frappe.get_all(
+            "Employee", filters={"name": ["in", list({s.employee for s in slips})]},
+            fields=["name", "employment_type"], limit_page_length=0)} if slips else {}
+        slips = [s for s in slips if cstr(employment_type).lower() in types.get(s.employee, "")]
+        resolved["employment_type"] = employment_type
+
+    def summary(items):
+        out = {"employees": len({s.get("employee") or s.name for s in items}), "slips": len(items)}
+        for f in sums:
+            out[PAYROLL_FIELDS[f]] = round(sum(flt(s.get(f)) for s in items), 2)
+        for f in rates:
+            vals = [flt(s.get(f)) for s in items if flt(s.get(f))]
+            out[RATE_FIELDS[f]] = round(sum(vals) / len(vals), 2) if vals else 0
+        if out["employees"]:
+            for f in ("gross_pay", "net_pay", "custom_overtime_amount", "custom_overtime_hours"):
+                if f in sums:
+                    out["Avg " + PAYROLL_FIELDS[f] + " per employee"] = round(
+                        out[PAYROLL_FIELDS[f]] / out["employees"], 2)
+        return out
+
+    if not slips and not (department or branch or employment_type) and not resolved.get("designation"):
+        return _employee_pay_baseline(department, branch, designation, employment_type, group_by)
+    result = {"month": m.strftime("%B %Y"), "matched": resolved, "total": summary(slips),
+              "note": "Totals of submitted salary slips of this month. Use these as the CURRENT numbers."}
+    group = cstr(group_by).strip().lower()
+    if group in ("department", "designation", "branch") and group in extra:
+        groups = {}
+        for s in slips:
+            groups.setdefault(cstr(s.get(group)) or "(not set)", []).append(s)
+        rows = []
+        for k, items in sorted(groups.items(), key=lambda x: -len(x[1])):
+            row = {group.title(): k}
+            row.update(summary(items))
+            rows.append(row)
+        result["by_" + group] = rows[:30]
+        offer(f"Payroll {m.strftime('%b %Y')} by {group}", rows)
+    return _jsonable(result)
+
+
+
+EMPLOYEE_PAY_FIELDS = {"custom_gross_salary": "Gross Salary", "custom_basic_pay": "Basic Pay",
+                       "custom_basic_salary": "Basic Salary", "ctc": "CTC (yearly)"}
+
+
+def _employee_pay_baseline(department=None, branch=None, designation=None, employment_type=None, group_by=None):
+    """No salary slips yet: base the what-if on the pay saved on the Employee records."""
+    meta = frappe.get_meta("Employee")
+    fields = [f for f in EMPLOYEE_PAY_FIELDS if meta.has_field(f)]
+    if not fields:
+        raise ToolError("No submitted salary slips and no pay field on the Employee records. Tell the user the "
+                        "current salary numbers are not in the ERP yet, so the what-if cannot be worked out.")
+    filters = {"status": "Active"}
+    resolved = {}
+    for field, doctype, value in (("department", "Department", department), ("branch", "Branch", branch),
+                                  ("designation", "Designation", designation)):
+        if value:
+            try:
+                names = _resolve_names(doctype, value)
+            except ToolError:
+                if doctype != "Designation":
+                    raise
+                names = []
+            if not names:
+                if doctype == "Designation":
+                    resolved["not_found"] = (f"No designation '{value}' in this ERP: these are COMPANY averages. "
+                                             "Use 'Avg ... per employee' for the new staff and say so.")
+                    continue
+                raise ToolError(f"No {doctype} matches '{value}'.")
+            filters[field] = ["in", names]
+            resolved[field] = names
+    if employment_type:
+        filters["employment_type"] = ["like", f"%{employment_type}%"]
+        resolved["employment_type"] = employment_type
+    extra = [f for f in ("department", "designation", "branch") if meta.has_field(f)]
+    emps = frappe.get_all("Employee", filters=filters, fields=["name"] + extra + fields, limit_page_length=MAX_SCAN)
+
+    def summary(items):
+        out = {"employees": len(items)}
+        for f in fields:
+            vals = [flt(e.get(f)) for e in items if flt(e.get(f))]
+            label = EMPLOYEE_PAY_FIELDS[f]
+            out[label + " total"] = round(sum(vals), 2)
+            out["Avg " + label + " per employee"] = round(sum(vals) / len(vals), 2) if vals else 0
+            out[label + " filled for"] = len(vals)
+            if f == "ctc" and vals:
+                out["Avg monthly CTC per employee"] = round(sum(vals) / len(vals) / 12, 2)
+        return out
+
+    result = {"source": "Employee records (no submitted salary slips yet)", "matched": resolved,
+              "total": summary(emps),
+              "note": "There are no submitted salary slips, so these are the pay amounts saved on Active Employee "
+                      "records. Tell the user the numbers come from the employee records, not from payroll. "
+                      "CTC is yearly; monthly = CTC / 12."}
+    group = cstr(group_by).strip().lower()
+    if group in extra:
+        groups = {}
+        for e in emps:
+            groups.setdefault(cstr(e.get(group)) or "(not set)", []).append(e)
+        rows = []
+        for k, items in sorted(groups.items(), key=lambda x: -len(x[1])):
+            row = {group.title(): k}
+            row.update(summary(items))
+            rows.append(row)
+        result["by_" + group] = rows[:30]
+    return _jsonable(result)
+
+
+def stock_balance(item=None, warehouse=None):
+    """Stock in hand (Bin) of one item (found by code or name) or of all items, warehouse-wise."""
+    if not _readable("Bin"):
+        raise ToolError("You do not have permission to read stock.")
+    filters = {}
+    found = []
+    if item:
+        text = cstr(item).strip()
+        if frappe.db.exists("Item", text):
+            found = [text]
+        else:
+            like = f"%{text}%"
+            found = frappe.get_all("Item", filters=[["item_name", "like", like]], or_filters=None, pluck="name",
+                                   limit_page_length=50) or frappe.get_all("Item", filters=[["name", "like", like]],
+                                                                            pluck="name", limit_page_length=50)
+        if not found:
+            return {"item": text, "found": 0, "note": f"No item matches '{text}'. Ask the user for the item code."}
+        filters["item_code"] = ["in", found]
+    if warehouse:
+        wh = frappe.get_all("Warehouse", filters=[["name", "like", f"%{cstr(warehouse).strip()}%"]], pluck="name",
+                            limit_page_length=50)
+        if not wh:
+            return {"warehouse": warehouse, "note": f"No warehouse matches '{warehouse}'."}
+        filters["warehouse"] = ["in", wh]
+    rows = frappe.get_list("Bin", filters=filters, fields=["item_code", "warehouse", "actual_qty", "reserved_qty",
+                           "projected_qty", "stock_value", "stock_uom"], limit_page_length=MAX_SCAN)
+    rows = [r for r in rows if flt(r.actual_qty) or flt(r.projected_qty)]
+    names = {}
+    if rows:
+        for r in frappe.get_all("Item", filters={"name": ["in", list({r.item_code for r in rows})]},
+                                fields=["name", "item_name"], limit_page_length=0):
+            names[r.name] = r.item_name
+    by_item = {}
+    for r in rows:
+        g = by_item.setdefault(r.item_code, {"item_code": r.item_code, "item_name": names.get(r.item_code, ""),
+                                              "uom": r.stock_uom, "actual_qty": 0, "projected_qty": 0,
+                                              "stock_value": 0, "warehouses": 0})
+        g["actual_qty"] += flt(r.actual_qty)
+        g["projected_qty"] += flt(r.projected_qty)
+        g["stock_value"] += flt(r.stock_value)
+        g["warehouses"] += 1
+    items = sorted(by_item.values(), key=lambda x: -x["actual_qty"])
+    offer("Stock by warehouse", [{"Item": r.item_code, "Item Name": names.get(r.item_code, ""),
+                                  "Warehouse": r.warehouse, "Qty": flt(r.actual_qty), "UOM": r.stock_uom,
+                                  "Projected": flt(r.projected_qty), "Value": flt(r.stock_value)} for r in rows],
+          doctype=None)
+    return _jsonable({"items_matched": len(found) if item else None, "items_in_stock": len(items),
+                      "items": [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in x.items()}
+                                for x in items[:15]],
+                      "note": "" if items else "No stock found for this item / warehouse."})
+
+
+SALES_GROUPS = ("territory", "customer_group", "customer", "cost_center", "company", "set_warehouse")
+
+
+def sales_baseline(days=90, group_by="territory", place=None):
+    """Typical SALES (submitted Sales Invoices) of the last N days: total, average per day and per weekday,
+    last 7 days, and the share of each territory / customer group / customer ... Start of every sales what-if."""
+    if not _readable("Sales Invoice"):
+        raise ToolError("You do not have permission to read Sales Invoices.")
+    days = max(7, min(cint(days) or 90, 730))
+    end = add_days(getdate(nowdate()), -1)
+    start = add_days(end, -(days - 1))
+    meta = frappe.get_meta("Sales Invoice")
+    groups = [g for g in SALES_GROUPS if meta.has_field(g)]
+    fields = ["name", "posting_date", "grand_total"] + groups
+    filters = {"docstatus": 1, "posting_date": ["between", [start, end]]}
+    if meta.has_field("is_return"):
+        filters["is_return"] = 0
+    rows = frappe.get_list("Sales Invoice", filters=filters, fields=fields, limit_page_length=MAX_SCAN * 3)
+    if not rows:
+        return {"from": str(start), "to": str(end), "invoices": 0,
+                "note": "No submitted sales invoices in this period: sales are not recorded in this ERP "
+                        "(or under another document). Say so plainly; do not invent sales numbers."}
+    matched = None
+    if place:
+        p = cstr(place).strip().lower()
+        hits = {g: [r for r in rows if p in cstr(r.get(g)).lower()] for g in groups}
+        best = max(hits, key=lambda g: len(hits[g])) if hits else None
+        if best and hits[best]:
+            amt = sum(flt(r.grand_total) for r in hits[best])
+            matched = {"field": best, "values": sorted({cstr(r.get(best)) for r in hits[best]})[:10],
+                       "invoices": len(hits[best]), "total": round(amt, 2), "avg_per_day": round(amt / days, 2)}
+        else:
+            matched = {"not_found": f"'{place}' is not in {', '.join(groups)} of any invoice. Ask the user how "
+                                    "this place is recorded (territory, customer, cost center ...)."}
+    total = sum(flt(r.grand_total) for r in rows)
+    by_weekday = {}
+    for r in rows:
+        wd = getdate(r.posting_date).strftime("%A")
+        by_weekday[wd] = by_weekday.get(wd, 0) + flt(r.grand_total)
+    weeks = max(1, days / 7)
+    week_from = add_days(end, -6)
+    result = {
+        "from": str(start), "to": str(end), "days": days, "invoices": len(rows),
+        "total": round(total, 2), "avg_per_day": round(total / days, 2),
+        "avg_per_weekday": {k: round(v / weeks, 2) for k, v in by_weekday.items()},
+        "today": getdate(nowdate()).strftime("%A"),
+        "last_7_days": round(sum(flt(r.grand_total) for r in rows if getdate(r.posting_date) >= week_from), 2),
+    }
+    g = cstr(group_by).strip().lower()
+    if g in groups:
+        agg = {}
+        for r in rows:
+            k = cstr(r.get(g)) or "(not set)"
+            agg[k] = agg.get(k, 0) + flt(r.grand_total)
+        top = sorted(agg.items(), key=lambda x: -x[1])
+        result["by_" + g] = [{"name": k, "total": round(v, 2), "avg_per_day": round(v / days, 2),
+                              "share_pct": round(v / total * 100, 1) if total else 0} for k, v in top[:12]]
+        offer(f"Sales by {g} ({start} to {end})",
+              [{g.replace("_", " ").title(): k, "Total": round(v, 2), "Avg per day": round(v / days, 2),
+                "Share %": round(v / total * 100, 1) if total else 0} for k, v in top])
+    if matched:
+        result["place"] = matched
+    result["fields_that_hold_a_place"] = groups
+    return _jsonable(result)
+
+
+_CALC_FUNCS = {"round": round, "min": min, "max": max, "abs": abs, "sum": lambda *a: sum(a)}
+
+
+def _calc(node, names):
+    import ast
+    import operator as op
+
+    ops = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv, ast.FloorDiv: op.floordiv,
+           ast.Mod: op.mod, ast.Pow: op.pow}
+    if isinstance(node, ast.Expression):
+        return _calc(node.body, names)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in names:
+            raise ToolError(f"Unknown name '{node.id}' - define it in variables first")
+        return names[node.id]
+    if isinstance(node, ast.BinOp) and type(node.op) in ops:
+        right = _calc(node.right, names)
+        if isinstance(node.op, ast.Pow) and abs(right) > 10:
+            raise ToolError("Power too large")
+        return ops[type(node.op)](_calc(node.left, names), right)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        v = _calc(node.operand, names)
+        return -v if isinstance(node.op, ast.USub) else v
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CALC_FUNCS \
+            and not node.keywords and len(node.args) <= 50:
+        return _CALC_FUNCS[node.func.id](*[_calc(a, names) for a in node.args])
+    raise ToolError("Only numbers, + - * / ( ), round, min, max, abs and sum are allowed")
+
+
+def calculate(steps, variables=None):
+    """Exact arithmetic for what-if questions. steps = {"name": "expression", ...} worked out in order."""
+    import ast
+
+    names = {}
+    for k, v in (variables or {}).items():
+        try:
+            names[cstr(k)] = float(cstr(v).replace(",", ""))
+        except Exception:
+            raise ToolError(f"Variable '{k}' must be a number")
+    if isinstance(steps, list):
+        steps = {cstr(x.get("name")): x.get("expression") for x in steps if isinstance(x, dict)}
+    if not isinstance(steps, dict) or not steps:
+        raise ToolError("Give steps as {name: expression}")
+    out = {}
+    for k, expr in list(steps.items())[:40]:
+        expr = re.sub(r"(?<=\d),(?=\d{3}\b)", "", cstr(expr))  # 1,500 -> 1500 but round(x, 2) stays
+        if len(expr) > 400:
+            raise ToolError("Expression too long")
+        val = _calc(ast.parse(expr, mode="eval"), names)
+        names[cstr(k)] = val
+        out[cstr(k)] = round(val, 2) if isinstance(val, float) else val
+    return {"results": out, "note": "Exact results. Nothing in the ERP was changed."}
+
+
+# ---------------- overview: many things in ONE call (fast, few tokens) ----------------
+
+OVERVIEW_PARTS = ["work_orders", "employees", "salary_slips", "attendance", "missing_punch", "pending_approvals"]
+
+
+def overview(date=None, include=None):
+    """Counts (+ a few names) of many topics at once; every complete list goes to View all / Excel."""
+    day = getdate(date) if date else getdate(nowdate())
+    want = [p for p in (include or OVERVIEW_PARTS) if p in OVERVIEW_PARTS] or OVERVIEW_PARTS
+    out = {"date": str(day)}
+
+    def safe(key, fn):
+        try:
+            out[key] = fn()
+        except ToolError as e:
+            out[key] = {"not_available": str(e)}
+        except frappe.PermissionError:
+            out[key] = {"not_available": "no permission"}
+        except Exception as e:
+            out[key] = {"not_available": cstr(e)[:120]}
+
+    if "work_orders" in want and frappe.db.exists("DocType", "Work Order Slip"):
+        def wo():
+            if not _readable("Work Order Slip"):
+                raise ToolError("no permission")
+            meta = frappe.get_meta("Work Order Slip")
+            fields = ["name"] + _existing_fields(meta, ["machine_name", "priority", "date", "requesting_department",
+                                                        "assigned_department", "work_status"])
+            rows = frappe.get_list("Work Order Slip", filters={"docstatus": ["!=", 2]}, fields=fields,
+                                   order_by="creation desc", limit_page_length=MAX_SCAN)
+            by = {}
+            for r in rows:
+                k = cstr(r.get("work_status")) or "(not set)"
+                by[k] = by.get(k, 0) + 1
+            offer("All work orders", rows, fields, doctype="Work Order Slip")
+            open_rows = [r for r in rows if r.get("work_status") != "Completed"]
+            return {"total": len(rows), "open": len(open_rows), "by_status": by}
+        safe("work_orders", wo)
+
+    if "employees" in want:
+        def emp():
+            r = employee_stats(group_by="department")
+            return {"active": r.get("total"), "by_department": dict(list((r.get("by_department") or {}).items())[:8])}
+        safe("employees", emp)
+
+    if "salary_slips" in want:
+        def slips():
+            if not (_allow_salary() or _allow_sensitive()) or not _readable("Salary Slip"):
+                raise ToolError("salary data is closed for the assistant")
+            last = frappe.get_list("Salary Slip", filters={"docstatus": ["!=", 2]}, pluck="start_date",
+                                   order_by="start_date desc", limit_page_length=1)
+            if not last:
+                return {"total": 0}
+            m = getdate(last[0]).replace(day=1)
+            fields = ["name", "employee", "employee_name", "start_date", "end_date", "docstatus"] + \
+                _existing_fields(frappe.get_meta("Salary Slip"), ["department", "gross_pay", "net_pay"])
+            rows = frappe.get_list("Salary Slip", filters={"docstatus": ["!=", 2], "start_date": [">=", m]},
+                                   fields=fields, order_by="employee_name asc", limit_page_length=MAX_SCAN)
+            offer(f"Salary slips {m.strftime('%b %Y')}", rows, fields, doctype="Salary Slip")
+            return {"month": m.strftime("%B %Y"), "total": len(rows),
+                    "submitted": len([r for r in rows if r.docstatus == 1]),
+                    "draft": len([r for r in rows if r.docstatus == 0]),
+                    "net_pay_submitted": round(sum(flt(r.get("net_pay")) for r in rows if r.docstatus == 1), 2)}
+        safe("salary_slips", slips)
+
+    if "attendance" in want:
+        def att():
+            r = attendance_summary(date=str(day), show="late")
+            late = r.get("late_list") or []
+            return {"present": r.get("present"), "absent": r.get("absent"), "on_leave": r.get("on_leave"),
+                    "late": r.get("late"), "late_first": [x.get("name") for x in late[:5]],
+                    "holiday": r.get("holiday", "")}
+        safe("attendance", att)
+
+    if "missing_punch" in want:
+        def miss():
+            # today is not over yet: yesterday gives the real missing check-outs
+            check_day = add_days(day, -1) if day == getdate(nowdate()) else day
+            r = missing_checkout(date=str(check_day))
+            return {"date": str(check_day), "missing_checkout": r.get("missing_checkout"),
+                    "first": [x.get("Name") for x in (r.get("list") or [])[:5]]}
+        safe("missing_punch", miss)
+
+    if "pending_approvals" in want:
+        def pending():
+            res, rows = {}, []
+            if frappe.db.exists("DocType", "Work Order Completion") and _readable("Work Order Completion"):
+                meta = frappe.get_meta("Work Order Completion")
+                if meta.has_field("workflow_state"):
+                    wc = frappe.get_list("Work Order Completion", filters={"workflow_state": "Pending Approval",
+                                         "docstatus": ["!=", 2]}, fields=["name", "workflow_state", "modified"],
+                                         limit_page_length=MAX_SCAN)
+                    res["work_order_completion"] = len(wc)
+                    rows += [{"Type": "Work Order Completion", "Document": r.name, "State": r.workflow_state,
+                              "Since": cstr(r.modified)[:10]} for r in wc]
+            if frappe.db.exists("DocType", "Work Order Slip") and _readable("Work Order Slip"):
+                ws = frappe.get_list("Work Order Slip", filters={"work_status": "Pending Approval",
+                                     "docstatus": ["!=", 2]}, fields=["name", "work_status", "modified"],
+                                     limit_page_length=MAX_SCAN)
+                res["work_order_slip"] = len(ws)
+                rows += [{"Type": "Work Order Slip", "Document": r.name, "State": r.work_status,
+                          "Since": cstr(r.modified)[:10]} for r in ws]
+            if _readable("Leave Application"):
+                la = frappe.get_list("Leave Application", filters={"status": "Open", "docstatus": 0},
+                                     fields=["name", "employee_name", "from_date", "to_date", "modified"],
+                                     limit_page_length=MAX_SCAN)
+                res["leave_applications"] = len(la)
+                rows += [{"Type": "Leave Application", "Document": r.name, "State": f"{r.employee_name} "
+                          f"{r.from_date} to {r.to_date}", "Since": cstr(r.modified)[:10]} for r in la]
+            if rows:
+                offer("Pending approvals", rows)
+            res["total"] = len(rows)
+            return res
+        safe("pending_approvals", pending)
+
+    out["note"] = ("Complete lists of every part are attached under the answer (View all / Excel). "
+                   "Show one short line per part (count + up to 5 names), no long tables.")
+    return _jsonable(out)
+
+
+def remember_term(term, meaning):
+    from ats_assistant.assistant import understand
+
+    return understand.remember_term(term, meaning)
+
+
 def manage_automation(**kwargs):
     """Scheduled questions / reminders of the current user (see automation.py)."""
     from ats_assistant.assistant import automation
 
     return automation.manage_automation(**kwargs)
+
+
+def _act(name):
+    def run(**kwargs):
+        from ats_assistant.assistant import actions
+        return getattr(actions, name)(**kwargs)
+    return run
+
+
+ACTION_TOOLS = ["plan_remove_duplicate_attendance", "plan_mark_attendance", "plan_cancel_records", "plan_update_field"]
 
 
 # ---------------- registry ----------------
@@ -1050,6 +1666,13 @@ FUNCTIONS = {
     "leave_balance": leave_balance,
     "missing_checkout": missing_checkout,
     "manage_automation": manage_automation,
+    "payroll_baseline": payroll_baseline,
+    "calculate": calculate,
+    "remember_term": remember_term,
+    "overview": overview,
+    "sales_baseline": sales_baseline,
+    "stock_balance": stock_balance,
+    **{n: _act(n) for n in ACTION_TOOLS},
 }
 
 _FILTERS_SCHEMA = {
@@ -1154,6 +1777,50 @@ SCHEMAS = [
          "department": {"type": "string"},
          "branch": {"type": "string"},
          "employee": {"type": "string", "description": "employee ID or name"}}}},
+    {"name": "payroll_baseline",
+     "description": "CURRENT salary totals of one month from submitted salary slips (employees, gross, net, "
+                    "overtime hours and amount, allowance, tax, average rates, average per employee), optionally "
+                    "for a department / branch / designation / employment type and grouped. Use it as the "
+                    "starting point of every WHAT-IF salary / overtime / headcount question.",
+     "parameters": {"type": "object", "properties": {
+         "month": {"type": "string", "description": "YYYY-MM, default the latest month with salary slips"},
+         "department": {"type": "string"}, "branch": {"type": "string"}, "designation": {"type": "string"},
+         "employment_type": {"type": "string", "description": "e.g. Daily Wages, Permanent"},
+         "group_by": {"type": "string", "enum": ["department", "designation", "branch"]}}}},
+    {"name": "stock_balance",
+     "description": "Stock in hand of an item (by name or code, e.g. cement) or all items, warehouse-wise.",
+     "parameters": {"type": "object", "properties": {
+         "item": {"type": "string", "description": "item name or code, e.g. cement"},
+         "warehouse": {"type": "string", "description": "part of a warehouse name"}}}},
+    {"name": "sales_baseline",
+     "description": "SALES (bikri) of the last N days from submitted Sales Invoices.",
+     "parameters": {"type": "object", "properties": {
+         "days": {"type": "integer", "description": "look-back days, default 90"},
+         "group_by": {"type": "string", "enum": list(SALES_GROUPS)},
+         "place": {"type": "string", "description": "a city / area / customer to single out, e.g. Lahore"}}}},
+    {"name": "calculate",
+     "description": "Exact calculator for WHAT-IF scenarios. Put the current numbers (from tools) in variables, "
+                    "then steps worked out in order, each can use earlier step names. Example: variables "
+                    "{\"ot\": 165676}, steps {\"new_ot\": \"ot * 1.10\", \"extra\": \"new_ot - ot\", "
+                    "\"pct\": \"extra / ot * 100\"}. ALWAYS use it for what-if math, never calculate yourself.",
+     "parameters": {"type": "object", "properties": {
+         "variables": {"type": "object", "description": "name -> number (current values)"},
+         "steps": {"type": "object", "description": "name -> expression using + - * / ( ) round min max abs sum"}},
+         "required": ["steps"]}},
+    {"name": "overview",
+     "description": "MANY topics in ONE call: work orders (total/open), active employees, salary slips of the latest "
+                    "month, today's attendance and late, missing punch, pending approvals. Use it whenever the user "
+                    "asks for several of these together / summary / khulasa / sab ki list.",
+     "parameters": {"type": "object", "properties": {
+         "date": {"type": "string", "description": "YYYY-MM-DD, default today"},
+         "include": {"type": "array", "items": {"type": "string", "enum": OVERVIEW_PARTS},
+                     "description": "only these parts (default all)"}}}},
+    {"name": "remember_term",
+     "description": "Save a company word so the assistant always understands it (System Manager only).",
+     "parameters": {"type": "object", "properties": {
+         "term": {"type": "string", "description": "the word, e.g. CP"},
+         "meaning": {"type": "string", "description": "what it means, e.g. Department CONCRETE PLANT - NSA"}},
+         "required": ["term", "meaning"]}},
     {"name": "manage_automation",
      "description": "Create, list, pause, resume, delete or run-now the user's AUTOMATIONS: a question the assistant "
                     "answers by itself on a schedule (\"roz 10 baje absent list bhejo\", \"har somwar overtime\", "
@@ -1162,13 +1829,14 @@ SCHEMAS = [
      "parameters": {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["create", "list", "pause", "resume", "delete", "run_now"]},
          "title": {"type": "string", "description": "short name, e.g. 'Daily absent list'"},
-         "question": {"type": "string", "description": "self-contained question to ask each time (relative dates "
-                      "like aaj / kal / is mahine, include department or employee ID), or the reminder text"},
+         "question": {"type": "string", "description": "the user's own words of what to send each time (keep "
+                      "total / all / open / list), or the reminder text"},
          "kind": {"type": "string", "enum": ["Question", "Reminder"],
                   "description": "Question = fetch live ERP data each time (default). Reminder = only send a "
                                  "fixed message, used just for 'yaad dilana / remind me'"},
          "frequency": {"type": "string", "enum": ["Once", "Daily", "Working Days (Mon-Sat)", "Weekly", "Monthly"]},
          "time": {"type": "string", "description": "HH:MM 24-hour, e.g. 10:00 or 15:30"},
+         "in_minutes": {"type": "integer", "description": "for 'N minute baad / in N minutes': N (no time needed)"},
          "weekday": {"type": "string", "description": "for Weekly, e.g. Monday"},
          "day_of_month": {"type": "integer", "description": "for Monthly, 1-31"},
          "date": {"type": "string", "description": "YYYY-MM-DD for Once"},
@@ -1196,32 +1864,125 @@ SCHEMAS = [
          "query": {"type": "string", "description": "a single SELECT ... statement, no semicolon"},
          "limit": {"type": "integer", "description": "max rows (1-100)"}},
          "required": ["query"]}},
+    {"name": "plan_remove_duplicate_attendance",
+     "description": "PREVIEW of removing duplicate attendance (same employee, same day, 2+ records). Nothing changes; "
+                    "the user confirms with a button.",
+     "parameters": {"type": "object", "properties": {
+         "date": {"type": "string", "description": "one day YYYY-MM-DD"},
+         "from_date": {"type": "string"}, "to_date": {"type": "string"},
+         "department": {"type": "string"}, "employee": {"type": "string"}}}},
+    {"name": "plan_mark_attendance",
+     "description": "PREVIEW of marking attendance (Present / Absent / Half Day / Work From Home) for employees who have "
+                    "NO attendance that day. Nothing changes; the user confirms with a button.",
+     "parameters": {"type": "object", "properties": {
+         "date": {"type": "string"}, "status": {"type": "string"},
+         "department": {"type": "string"},
+         "employees": {"type": "array", "items": {"type": "string"}, "description": "IDs or names (optional)"}},
+         "required": ["date", "status"]}},
+    {"name": "plan_cancel_records",
+     "description": "PREVIEW of removing records: submitted -> Cancel, draft -> Delete. Give IDs (names) or a filter. "
+                    "Nothing changes; the user confirms with a button.",
+     "parameters": {"type": "object", "properties": {
+         "doctype": {"type": "string"},
+         "names": {"type": "array", "items": {"type": "string"}},
+         "filters": _FILTERS_SCHEMA}, "required": ["doctype"]}},
+    {"name": "plan_update_field",
+     "description": "PREVIEW of setting ONE field to a value on some records (IDs or filter). Nothing changes; the user "
+                    "confirms with a button.",
+     "parameters": {"type": "object", "properties": {
+         "doctype": {"type": "string"}, "field": {"type": "string", "description": "fieldname"},
+         "value": {"type": "string"},
+         "names": {"type": "array", "items": {"type": "string"}},
+         "filters": _FILTERS_SCHEMA}, "required": ["doctype", "field", "value"]}},
 ]
 
 
-def get_schemas():
-    """Tools this user may use (run_sql only for allowed roles)."""
+# Short descriptions sent to the AI (fewer tokens = faster answers and the free AI limit lasts longer)
+_SHORT = {
+    "list_doctypes": "Find DocTypes (tables) by part of the name, e.g. 'leave', 'stock'.",
+    "describe_doctype": "Fields of a DocType (fieldname, label, type, options).",
+    "query_records": "List records with fields, filters, order. Returns total_matching and some rows.",
+    "aggregate": "Exact count / sum / avg / min / max, optionally grouped. Use for every how-many / total question.",
+    "get_document": "One record by name with all fields and child tables.",
+    "list_reports": "Find reports by part of the name.",
+    "describe_report": "Filters a report needs.",
+    "run_report": "Run a report with filters (dates YYYY-MM-DD). Returns totals and rows.",
+    "system_info": "Installed apps, companies, number of active employees.",
+    "search_records": "Find a record by a name / word / ID the user said (employees first, then everything).",
+    "employee_stats": "Exact employee count (Active by default) by department / branch / designation, grouped, "
+                      "with names if asked. Understands short names like IT, HR, CEO.",
+    "attendance_summary": "One day's attendance: present / absent / late / on leave, department-wise; "
+                          "show = list those employees.",
+    "leave_balance": "Remaining leaves of one employee.",
+    "missing_checkout": "Employees who checked in but did not check out, one day or a range (max 31 days).",
+    "web_lookup": "Wikipedia lookup for general world facts (never company data).",
+    "run_sql": "One read-only SELECT (tables `tabDocType`) for joins / grouping.",
+    "payroll_baseline": "CURRENT salary totals of a month from salary slips (gross, net, overtime, averages), by "
+                        "department / branch / designation / employment type. Start of every what-if.",
+    "sales_baseline": "SALES (bikri, not salary) of the last N days: total, average per day / weekday, share by "
+                      "territory / customer group / customer, one place. Start of every sales question / what-if.",
+    "calculate": "Exact calculator: variables {name: number}, steps {name: expression} in order "
+                 "(+ - * / ( ) round min max abs sum). Use for all what-if math.",
+    "manage_automation": "Create / list / pause / resume / delete / run_now the user's scheduled questions and "
+                         "reminders (results come in the chat, bell and email if asked).",
+}
+_FILTERS_SCHEMA["description"] = ("Filters like {\"status\": \"Active\", \"date\": [\">=\", \"2026-10-01\"]}; "
+                                  "operators = != > < >= <= like in between is")
+for _s in SCHEMAS:
+    if _s["name"] in _SHORT:
+        _s["description"] = _SHORT[_s["name"]]
+    for _p in (_s.get("parameters") or {}).get("properties", {}).values():
+        if isinstance(_p, dict) and len(_p.get("description", "")) > 90:
+            _p["description"] = _p["description"][:90].rsplit(" ", 1)[0]
+
+def get_schemas(names=None):
+    """Tools this user may use (run_sql only for allowed roles); names = only these tools."""
     out = [s for s in SCHEMAS if s["name"] != "run_sql" or _sql_allowed()]
+    if any(s["name"] in ACTION_TOOLS for s in out):
+        from ats_assistant.assistant import actions
+        if not actions.allowed():
+            out = [s for s in out if s["name"] not in ACTION_TOOLS]
+    if names is not None:
+        out = [s for s in out if s["name"] in set(names)]
     if frappe.conf.get("ats_ai_disable_web"):
         out = [s for s in out if s["name"] != "web_lookup"]
     return out
+
+
+def _company_doctype(args):
+    """The company keeps its work orders in "Work Order Slip". If the AI asks for the (empty) manufacturing
+    "Work Order", use Work Order Slip instead. Returns a note or ""."""
+    if not isinstance(args, dict) or cstr(args.get("doctype")).strip() != "Work Order":
+        return ""
+    try:
+        if frappe.db.exists("DocType", "Work Order Slip") and (
+                not frappe.db.exists("DocType", "Work Order") or not frappe.db.count("Work Order")):
+            args["doctype"] = "Work Order Slip"
+            return "Note: this company keeps work orders in 'Work Order Slip' (manufacturing Work Order is empty)."
+    except Exception:
+        pass
+    return ""
 
 
 def run_tool(name, args):
     fn = FUNCTIONS.get(name)
     if not fn:
         return json.dumps({"error": f"Unknown tool {name}"})
+    note = _company_doctype(args)
     try:
         result = fn(**(args or {}))
     except ToolError as e:
         return json.dumps({"error": str(e)})
     except TypeError as e:
         return json.dumps({"error": f"Wrong arguments for {name}: {e}"})
-    except frappe.PermissionError:
-        return json.dumps({"error": "Permission denied for this data."})
+    except frappe.PermissionError as e:
+        msg = cstr(e).strip() or "Permission denied for this data."
+        return json.dumps({"error": f"{msg[:200]} (if a field name may be wrong, call describe_doctype first)"})
     except Exception as e:
         frappe.db.rollback()
         return json.dumps({"error": f"{type(e).__name__}: {cstr(e)[:300]}"})
+    if note and isinstance(result, dict):
+        result["note_doctype"] = note
     text = json.dumps(result, default=str, ensure_ascii=False)
     if len(text) > MAX_RESULT_CHARS:
         text = text[:MAX_RESULT_CHARS] + ' ... [truncated: ask for fewer rows/fields or use aggregate]'

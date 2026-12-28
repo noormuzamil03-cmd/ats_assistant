@@ -161,3 +161,45 @@
 .ats-ai-badge { position: absolute; top: -3px; right: -3px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px;
 	background: #fff; color: #d23a2e; font-size: 11px; font-weight: 700; display: none; align-items: center; justify-content: center;
 	box-shadow: 0 1px 4px rgba(0, 0, 0, .3); border: 2px solid #d23a2e; }
+
+/* View all window (v2): column filters, paging, totals, column picker */
+.ats-ai-ds-bar { flex-wrap: wrap; }
+.ats-ai-ds-bar .q { min-width: 200px; }
+.ats-ai-ds-bar .cols-wrap { position: relative; }
+.ats-ai-ds-bar .cols-menu { display: none; position: absolute; top: 100%; right: 0; z-index: 20; margin-top: 4px; max-height: 320px;
+	overflow: auto; min-width: 200px; padding: 6px 10px; background: var(--card-bg, #fff); border: 1px solid var(--border-color, #e2e4e8);
+	border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .15); }
+.ats-ai-ds-bar .cols-menu.open { display: block; }
+.ats-ai-ds-bar .cols-menu label { display: flex; gap: 6px; align-items: center; margin: 3px 0; font-size: 12px; white-space: nowrap; cursor: pointer; }
+.ats-ai-ds-warn { margin-bottom: 8px; padding: 6px 10px; border-radius: 6px; background: #fff4e5; color: #8a5300; font-size: 12px; }
+.ats-ai-ds-table th.n, .ats-ai-ds-table td.n { text-align: right; }
+.ats-ai-ds-table .rn { width: 1%; color: var(--text-muted, #888); text-align: right; }
+.ats-ai-ds-table tr.flt th { position: sticky; top: 31px; padding: 4px 6px; background: var(--card-bg, #fff); cursor: default; }
+.ats-ai-ds-table tr.flt input { width: 100%; min-width: 60px; font-size: 11.5px; padding: 2px 6px; border: 1px solid var(--border-color, #d9dce1);
+	border-radius: 4px; background: var(--control-bg, #f8f8f8); color: inherit; }
+.ats-ai-ds-table tfoot td { position: sticky; bottom: 0; background: var(--subtle-fg, #f3f4f6); font-weight: 700; border-top: 2px solid var(--border-color, #cfd3d8); }
+.ats-ai-ds-table td.none { text-align: center; color: var(--text-muted, #888); padding: 18px; }
+.ats-ai-ds-table td a { color: #2f6fdf; }
+.ats-ai-ds-pager { display: flex; gap: 8px; align-items: center; justify-content: flex-end; margin-top: 8px; font-size: 12px; }
+.ats-ai-ds-pager select { font-size: 12px; padding: 1px 4px; border-radius: 4px; }
+.ats-ai-head .ats-ai-vset { padding: 4px 8px; }
+.ats-ai-ds-bar .cols-menu input { flex: none; }
+.ats-ai-ds-table table { border-collapse: separate; border-spacing: 0; }
+
+/* 👍 / 👎 */
+.ats-ai-fb { display: inline-flex; gap: 2px; margin-left: 2px; }
+.ats-ai-fb button { opacity: .55; }
+.ats-ai-fb button:hover, .ats-ai-fb button.on { opacity: 1; }
+.ats-ai-fb button.on { background: rgba(210, 58, 46, .14); }
+
+/* change-data confirm box */
+.ats-ai-action { margin-top: 8px; padding: 8px 10px; border: 1px solid rgba(210, 58, 46, .45); border-radius: 8px;
+	background: rgba(210, 58, 46, .06); }
+.ats-ai-act-title { font-weight: 600; margin-bottom: 2px; }
+.ats-ai-act-ops { font-size: 11px; opacity: .8; margin-bottom: 6px; }
+.ats-ai-act-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.ats-ai-act-btns button { border: 0; border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.ats-ai-act-yes { background: #d23a2e; color: #fff; }
+.ats-ai-act-no { background: rgba(127, 127, 127, .2); color: inherit; }
+.ats-ai-act-btns button:disabled { opacity: .55; cursor: default; }
+.ats-ai-act-state { font-size: 12px; font-weight: 600; }

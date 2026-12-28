@@ -24,7 +24,7 @@ def log(question, answer, calls=None, provider=None, started=None, voice=None, e
             return
         user = frappe.session.user
         calls = calls or []
-        frappe.get_doc({
+        doc = frappe.get_doc({
             "doctype": DOCTYPE,
             "user": user,
             "full_name": frappe.utils.get_fullname(user),
@@ -40,6 +40,7 @@ def log(question, answer, calls=None, provider=None, started=None, voice=None, e
             "via_voice": 1 if cint(voice) else 0,
             "ip_address": cstr(getattr(frappe.local, "request_ip", "") or ""),
         }).insert(ignore_permissions=True)
+        return doc.name
     except Exception:
         frappe.log_error(title="ATS Assistant audit log", message=frappe.get_traceback())
 

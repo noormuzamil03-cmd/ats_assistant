@@ -29,7 +29,8 @@ This question is running AUTOMATICALLY on a schedule (automation "{title}"). Nob
 answer directly with the latest data and never ask anything back. The answer is also EMAILED as a report, so:
 start with one clear sentence with the main number(s), then a small markdown table with the useful breakdown
 (e.g. by status, department or date - pick what fits the question, up to 15 rows), then at most one short
-line of what stands out. No greetings, no questions, no "let me know".
+line of what stands out. For a list, give the total and at most 15 rows: the COMPLETE list is attached as an Excel
+file automatically (never say it is too long). No greetings, no questions, no "let me know".
 """
 
 
@@ -151,7 +152,7 @@ def run_one(name, manual=False):
     previous = frappe.session.user
     _running(user, True)
     frappe.set_user(user)
-    answer, error = "", ""
+    answer, error, datasets = "", "", []
     try:
         if doc.kind == "Reminder":
             answer = cstr(doc.question)
@@ -175,11 +176,12 @@ def run_one(name, manual=False):
                     if not result.get("error"):
                         break
                     if attempt == 0:
-                        time.sleep(60)
+                        time.sleep(20)
                 answer = cstr(result.get("answer"))
+                datasets = api.pick_datasets(answer, getattr(frappe.local, "ats_ai_datasets", None) or [])
                 if result.get("error"):
                     error = cstr(result.get("error_text") or answer)
-        email_ok = deliver(doc, user, answer, error)
+        email_ok = deliver(doc, user, answer, error, datasets)
         frappe.db.set_value(DOCTYPE, name, {
             "last_run": now_datetime(),
             "last_status": "Error" if error else ("Email Failed" if email_ok is False else "Success"),
@@ -206,7 +208,33 @@ def _running(user, on):
         pass
 
 
-def deliver(doc, user, answer, error=""):
+def _light(datasets):
+    """What the chat window needs for View all / Excel: the id + the first rows (the rest stays on the server)."""
+    return [dict(ds, rows=(ds.get("rows") or [])[:100]) for ds in (datasets or [])][:4]
+
+
+def _excel_files(datasets):
+    """Complete lists behind the answer -> Excel attachments (all rows, up to 20,000 each)."""
+    from frappe.utils.xlsxutils import make_xlsx
+
+    from ats_assistant.assistant import tools
+
+    files = []
+    for ds in (datasets or [])[:3]:
+        full = tools.get_dataset(ds.get("id")) if ds.get("id") else None
+        rows = (full or ds).get("rows") or []
+        if not rows:
+            continue
+        cols = (full or ds).get("columns") or []
+        title = cstr((full or ds).get("title") or "list")
+        xlsx = make_xlsx([cols] + rows, title[:30])
+        fname = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_").lower()[:40] or "list"
+        files.append({"fname": f"{fname}_{now_datetime().strftime('%Y%m%d')}.xlsx", "fcontent": xlsx.getvalue(),
+                      "rows": len(rows), "title": title})
+    return files
+
+
+def deliver(doc, user, answer, error="", datasets=None):
     icon = "⏰" if doc.kind == "Reminder" else "📊"
     text = answer if not error else f"Automation could not run: {error}"
     first = re.sub(r"[*_#|`>\[\]]", "", cstr(text).strip().splitlines()[0] if cstr(text).strip() else "")[:120]
@@ -216,7 +244,8 @@ def deliver(doc, user, answer, error=""):
 
     email_ok, email_note = None, ""
     if cint(doc.send_email):
-        email_ok, email_note = _send_email(doc, user, subject, text)
+        files = [] if error else _excel_files(datasets)
+        email_ok, email_note = _send_email(doc, user, subject, text, files)
         text = text + "\n\n_" + email_note + "_"
 
     log = frappe.get_doc({
@@ -225,9 +254,13 @@ def deliver(doc, user, answer, error=""):
         "email_content": text,
     })
     log.insert(ignore_permissions=True)
+    light = _light(datasets)
+    if light:  # View all / Excel buttons for this result in the chat (48 hours, like normal answers)
+        frappe.cache().set_value(f"ats_ai_inbox_ds:{log.name}", light, expires_in_sec=48 * 3600)
 
     frappe.publish_realtime("ats_ai_delivery", {
         "id": log.name, "title": doc.title, "kind": doc.kind, "answer": text, "error": 1 if error else 0,
+        "datasets": light,
     }, user=user, after_commit=True)
 
     return email_ok
@@ -267,7 +300,7 @@ def check_recipients(emails, user):
             raise ValueError(f"{e} is not an ERP user. Only a System Manager can send to outside emails.")
 
 
-def email_html(doc, text):
+def email_html(doc, text, extra_html=""):
     """A clean report-style email (inline styles, works in Gmail / Outlook)."""
     esc = frappe.utils.escape_html
     body = frappe.utils.md_to_html(text) if hasattr(frappe.utils, "md_to_html") else f"<pre>{esc(text)}</pre>"
@@ -284,7 +317,7 @@ def email_html(doc, text):
     except Exception:
         company = ""
     try:
-        link = frappe.utils.get_url(f"/app/ats-ai-automation/{doc.name}")
+        link = frappe.utils.get_url_to_form(DOCTYPE, doc.name)  # right address on every Frappe version
     except Exception:
         link = ""
     when = now_datetime().strftime("%d %b %Y, %I:%M %p")
@@ -302,7 +335,7 @@ def email_html(doc, text):
 <div style="font-size:19px;font-weight:bold;margin-top:2px">{'&#9200; ' if is_reminder else '&#128202; '}{heading}</div>
 </div>
 <div style="padding:20px 22px;font-size:14px;line-height:1.55">
-{question}{body}
+{question}{body}{extra_html}
 <div style="margin-top:18px">{button}</div>
 </div>
 <div style="padding:12px 22px;background:#fafafa;border-top:1px solid #eee;font-size:11px;color:#888">
@@ -311,7 +344,7 @@ To stop it, tell the ATS Assistant "is automation ko band karo" or open My Autom
 </div></div></div>"""
 
 
-def _send_email(doc, user, subject, text):
+def _send_email(doc, user, subject, text, files=None):
     try:
         to = recipients(doc.get("email_to"), user)
     except ValueError as e:
@@ -321,7 +354,12 @@ def _send_email(doc, user, subject, text):
     if not email_ready():
         return False, "Email not sent: no outgoing Email Account is set up in the ERP."
     try:
-        queued = frappe.sendmail(recipients=to, subject=subject[:140], now=True, message=email_html(doc, text))
+        files = files or []
+        note = "".join(f"<p style='margin:10px 0 0;font-size:13px'>&#128206; Complete list attached: "
+                       f"<b>{frappe.utils.escape_html(f['title'])}</b> ({f['rows']} rows, Excel)</p>" for f in files)
+        queued = frappe.sendmail(recipients=to, subject=subject[:140], now=True,
+                                 message=email_html(doc, text, note),
+                                 attachments=[{"fname": f["fname"], "fcontent": f["fcontent"]} for f in files])
         # check what really happened (Email Queue status)
         qname = getattr(queued, "name", None) if queued else None
         status = frappe.db.get_value("Email Queue", qname, ["status", "error"], as_dict=True) if qname else None
@@ -329,7 +367,8 @@ def _send_email(doc, user, subject, text):
             return False, f"Email to {', '.join(to)} failed: {cstr(status.error).strip().splitlines()[-1][:150] if status.error else status.status}"
         if status and status.status != "Sent":
             return True, f"Email to {', '.join(to)} is in the mail queue (it arrives in 1-2 minutes)"
-        return True, "Email sent to " + ", ".join(to)
+        extra = (" with " + ", ".join(f"{f['rows']}-row Excel" for f in files)) if files else ""
+        return True, "Email sent to " + ", ".join(to) + extra
     except Exception as e:
         frappe.log_error(title="ATS Assistant automation email", message=frappe.get_traceback())
         return False, f"Email to {', '.join(to)} failed: {cstr(e)[:150]}"
@@ -390,7 +429,8 @@ def _row(r):
 
 
 def manage_automation(action, title=None, question=None, kind="Question", frequency="Daily", time=None,
-                      weekday=None, day_of_month=None, date=None, send_email=False, automation=None, email_to=None):
+                      weekday=None, day_of_month=None, date=None, send_email=False, automation=None, email_to=None,
+                      in_minutes=None):
     from ats_assistant.assistant.tools import ToolError
 
     if not frappe.db.exists("DocType", DOCTYPE):
@@ -417,6 +457,9 @@ def manage_automation(action, title=None, question=None, kind="Question", freque
             raise ToolError(f"You already have {limit} automations. Delete one first.")
         kind = "Reminder" if cstr(kind).lower().startswith("rem") else "Question"
         freq = normalise_frequency(frequency)
+        if cint(in_minutes) > 0:  # "5 minute baad": the server works out the clock time (exact)
+            at = now_datetime() + timedelta(minutes=cint(in_minutes))
+            freq, date, time = "Once", at.date().isoformat(), at.strftime("%H:%M")
         try:
             run_time = parse_time(time or "09:00")
         except ValueError as e:
@@ -497,7 +540,8 @@ def get_inbox():
             titles[r.document_name] = frappe.db.get_value(DOCTYPE, r.document_name, ["title", "kind"], as_dict=True) or {}
         t = titles[r.document_name]
         out.append({"id": r.name, "title": t.get("title") or r.subject, "kind": t.get("kind") or "Question",
-                    "answer": cstr(r.email_content), "time": cstr(r.creation)[:16]})
+                    "answer": cstr(r.email_content), "time": cstr(r.creation)[:16],
+                    "datasets": frappe.cache().get_value(f"ats_ai_inbox_ds:{r.name}") or []})
     # when the next automation of this user is due, so the chat checks right then (no refresh needed)
     nxt = (frappe.get_all(DOCTYPE, filters={"user": frappe.session.user, "enabled": 1, "next_run": ["is", "set"]},
                           pluck="next_run", order_by="next_run asc", limit_page_length=1) or [None])[0]
