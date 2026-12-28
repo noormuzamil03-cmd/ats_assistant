@@ -255,8 +255,8 @@ def deliver(doc, user, answer, error="", datasets=None):
     })
     log.insert(ignore_permissions=True)
     light = _light(datasets)
-    if light:  # View all / Excel buttons for this result in the chat (48 hours, like normal answers)
-        frappe.cache().set_value(f"ats_ai_inbox_ds:{log.name}", light, expires_in_sec=48 * 3600)
+    if light:  # View all / Excel buttons for this result in the chat (24 hours, like normal answers)
+        frappe.cache().set_value(f"ats_ai_inbox_ds:{log.name}", light, expires_in_sec=24 * 3600)
 
     frappe.publish_realtime("ats_ai_delivery", {
         "id": log.name, "title": doc.title, "kind": doc.kind, "answer": text, "error": 1 if error else 0,
@@ -480,9 +480,17 @@ def manage_automation(action, title=None, question=None, kind="Question", freque
             raise ToolError("That time is already over. Give a future date / time.")
         if doc.send_email:
             try:
-                check_recipients(recipients(doc.email_to, frappe.session.user), frappe.session.user)
+                to = recipients(doc.email_to, frappe.session.user)
+                check_recipients(to, frappe.session.user)
             except ValueError as e:
                 raise ToolError(str(e))
+            typed = getattr(frappe.local, "ats_ai_user_text", None)
+            own = cstr(frappe.db.get_value("User", frappe.session.user, "email")).lower()
+            if typed is not None:
+                for e in to:
+                    if e != own and e not in typed:
+                        raise ToolError(f"Use only an email address the user typed in the chat ({e} was not typed "
+                                        "by the user). Ask the user for the address.")
         doc.insert(ignore_permissions=True)
         out = {"created": _row(doc), "delivery": "chat popup + ERP bell" + (" + email" if doc.send_email else ""),
                "link": f"/app/ats-ai-automation/{doc.name}",

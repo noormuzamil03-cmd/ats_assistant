@@ -18,7 +18,8 @@ MAX_SCAN = 100000      # rows scanned for counts / sums
 MAX_RESULT_CHARS = 4000
 FULL_LIMIT = 20000     # rows kept for the chat's "View all" / Excel buttons (never sent to the AI)
 CHAT_ROWS = 500        # rows sent to the browser with the answer; the rest is loaded on "View all" / Excel
-DATASET_HOURS = 48     # how long the complete list stays available for View all / Excel
+DATASET_HOURS = 24     # how long the complete list stays available for View all / Excel
+MAX_CELLS = 300000     # a kept list is cut to this many cells (rows x columns) so the ERP cache stays small
 
 # Never readable through the assistant (system / security data)
 BLOCKED_DOCTYPES = {
@@ -231,7 +232,7 @@ def _label(key):
 
 def offer(title, rows, columns=None, doctype=None):
     """Keep the complete rows of a result for the chat's 'View all' / Excel buttons.
-    The whole list is kept on the server (cache, 48 h); the browser gets the first rows + an id."""
+    The whole list is kept on the server (cache, 24 h); the browser gets the first rows + an id."""
     try:
         if not rows:
             return
@@ -240,7 +241,8 @@ def offer(title, rows, columns=None, doctype=None):
             return
         if columns is None:
             columns = list(dict.fromkeys(k for r in rows[:50] for k in r.keys()))
-        data = _jsonable([[r.get(c) for c in columns] for r in rows[:FULL_LIMIT]])
+        keep = max(CHAT_ROWS, min(FULL_LIMIT, MAX_CELLS // max(1, len(columns))))
+        data = _jsonable([[r.get(c) for c in columns] for r in rows[:keep]])
         labels = [_label(c) for c in columns]
         ds_id = frappe.generate_hash(length=12)
         link_col = None
@@ -352,13 +354,66 @@ def query_records(doctype, filters=None, fields=None, order_by=None, limit=20, p
     full = frappe.get_list(meta.name, fields=fields, order_by=order_by or "modified desc",
                            limit_page_length=FULL_LIMIT, **kwargs)
     rows = full[:limit]
-    total = len(full) if len(full) < FULL_LIMIT else \
-        len(frappe.get_list(meta.name, pluck="name", limit_page_length=MAX_SCAN, **kwargs))
+    total = len(full) if len(full) < FULL_LIMIT else _db_count(meta.name, kwargs)
     offer(meta.name, full, doctype=meta.name)
     out = {"doctype": meta.name, "total_matching": total, "returned": len(rows), "rows": _jsonable(rows)}
     if skipped:
         out["note"] = "Cancelled records are not included (say 'cancelled not counted' only if it matters)."
     return out
+
+
+def _db_count(doctype, kwargs):
+    """Exact number of matching records, counted by the database (user permissions apply)."""
+    r = frappe.get_list(doctype, fields=["count(name) as n"], limit_page_length=1, **kwargs)
+    return cint(r[0].get("n")) if r else 0
+
+
+def _db_aggregate(meta, function, field, group_by, kwargs, top):
+    """count / sum / avg / min / max worked out by the database (exact for any size, permissions apply).
+    Returns None if this Frappe version cannot do it; then the rows are added up in Python."""
+    # fields are checked by _safe_fields; child tables are joined with their parent, so name the table
+    col = (lambda f: f"`tab{meta.name}`.`{f}`") if kwargs.get("parent_doctype") else (lambda f: f)
+    expr = f"count({col('name')})" if function == "count" else f"{function}({col(field)})"
+    try:
+        if group_by:
+            rows = frappe.get_list(meta.name, fields=[f"{col(group_by)} as grp", f"{expr} as value"],
+                                   group_by=col(group_by), limit_page_length=0, order_by=None, **kwargs)
+        else:
+            rows = frappe.get_list(meta.name, fields=[f"{expr} as value"], limit_page_length=1, order_by=None,
+                                   **kwargs)
+    except Exception:
+        frappe.db.rollback()
+        return None
+
+    def num(v):
+        if v is None:
+            return 0
+        if function in ("min", "max") and not isinstance(v, (int, float)):
+            try:
+                return flt(v) if cstr(v).replace(".", "", 1).lstrip("-").isdigit() else v
+            except Exception:
+                return v
+        return cint(v) if function == "count" else round(flt(v), 2)
+
+    result = {"doctype": meta.name, "function": function, "field": field, "exact": True}
+    if not group_by:
+        result["value"] = num(rows[0].get("value")) if rows else 0
+        return result
+    ranked = sorted(((cstr(r.get("grp")) or "(not set)", num(r.get("value"))) for r in rows),
+                    key=lambda x: -flt(x[1]) if isinstance(x[1], (int, float)) else 0)
+    top = max(1, min(cint(top) or 25, MAX_ROWS))
+    if function == "count":
+        result["value"] = sum(v for _k, v in ranked)
+    elif function == "sum":
+        result["value"] = round(sum(flt(v) for _k, v in ranked), 2)
+    else:
+        whole = _db_aggregate(meta, function, field, None, kwargs, top)
+        result["value"] = whole["value"] if whole else None
+    result["group_by"] = group_by
+    result["groups_total"] = len(ranked)
+    result["groups"] = [{"group": k, "value": v} for k, v in ranked[:top]]
+    offer(f"{function.title()} by {group_by}", [{_label(group_by): k, _label(field or "count"): v} for k, v in ranked])
+    return result
 
 
 def aggregate(doctype, function="count", field=None, filters=None, group_by=None,
@@ -371,6 +426,9 @@ def aggregate(doctype, function="count", field=None, filters=None, group_by=None
         raise ToolError(f"'{function}' needs a numeric field.")
     want = [f for f in (field, group_by) if f]
     want = _safe_fields(meta, want) if want else []
+    for f in (field, group_by):
+        if f and f not in want:
+            raise ToolError(f"'{f}' is restricted for the assistant.")
     fields = list(dict.fromkeys(["name"] + want))
 
     kwargs = {"filters": _filters(filters)}
@@ -380,6 +438,11 @@ def aggregate(doctype, function="count", field=None, filters=None, group_by=None
         kwargs["parent_doctype"] = parent_doctype
     else:
         kwargs["filters"], skipped = _not_cancelled(meta, kwargs["filters"])
+    exact = _db_aggregate(meta, function, field, group_by, kwargs, top)
+    if exact is not None:
+        if skipped:
+            exact["note"] = "Cancelled records are not included."
+        return _jsonable(exact)
     rows = frappe.get_list(meta.name, fields=fields, limit_page_length=MAX_SCAN, **kwargs)
 
     def calc(items):
@@ -897,10 +960,23 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
 
     # punches (machine check-ins)
     punches = {}
+    punch_shift = {}
     if _readable("Employee Checkin"):
+        c_meta = frappe.get_meta("Employee Checkin")
+        has_start = bool(c_meta.get_field("shift_start"))
+        c_fields = ["employee", "time", "log_type"] + _existing_fields(c_meta, ["shift", "shift_start"])
+        # night shifts: a punch belongs to the day its shift STARTED (shift_start, filled by HRMS), so the
+        # morning check-out of last night's shift does not make someone "present" today
+        window = [f"{add_days(day, -1)} 12:00:00", f"{add_days(day, 1)} 12:00:00"] if has_start \
+            else [f"{day} 00:00:00", f"{day} 23:59:59"]
         for c in frappe.get_list("Employee Checkin",
-                                 filters={"employee": ["in", ids], "time": ["between", [f"{day} 00:00:00", f"{day} 23:59:59"]]},
-                                 fields=["employee", "time", "log_type"], order_by="time asc", limit_page_length=MAX_SCAN):
+                                 filters={"employee": ["in", ids], "time": ["between", window]},
+                                 fields=c_fields, order_by="time asc", limit_page_length=MAX_SCAN):
+            belongs = getdate(c.get("shift_start")) if c.get("shift_start") else getdate(c.time)
+            if belongs != day:
+                continue
+            if c.get("shift") and c.employee not in punch_shift:
+                punch_shift[c.employee] = c.shift
             d = punches.setdefault(c.employee, {"first_in": None, "last_out": None})
             if c.log_type == "OUT":
                 d["last_out"] = c.time
@@ -934,7 +1010,7 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
     late = {e for e, a in att.items() if cint(a.get("late_entry"))} & present
     shift_cache = {}
     for e in present - late:
-        shift = emps[e].get("default_shift")
+        shift = punch_shift.get(e) or emps[e].get("default_shift")
         first_in = (punches.get(e) or {}).get("first_in")
         if not shift or not first_in:
             continue
@@ -971,7 +1047,8 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
         offer(f"{show.replace('_', ' ').title()} - {day}", rows)
         if len(rows) > MAX_ROWS:
             result["note"] = f"showing {MAX_ROWS} of {len(rows)}"
-    result["counting_rule"] = ("present = machine check-in today or attendance Present / Half Day / Work From Home; "
+    result["counting_rule"] = ("present = machine check-in for this day's shift (night shift punches count for the "
+                               "day the shift started) or attendance Present / Half Day / Work From Home; "
                                "on_leave = approved leave; absent = the rest of the active employees")
     return _jsonable(result)
 
@@ -1222,7 +1299,7 @@ def payroll_baseline(month=None, department=None, branch=None, designation=None,
     slips = frappe.get_list("Salary Slip", filters=filters, fields=["name"] + extra + sums + rates,
                             limit_page_length=MAX_SCAN)
     if employment_type:
-        types = {e.name: cstr(e.employment_type).lower() for e in frappe.get_all(
+        types = {e.name: cstr(e.employment_type).lower() for e in frappe.get_list(
             "Employee", filters={"name": ["in", list({s.employee for s in slips})]},
             fields=["name", "employment_type"], limit_page_length=0)} if slips else {}
         slips = [s for s in slips if cstr(employment_type).lower() in types.get(s.employee, "")]
@@ -1296,7 +1373,9 @@ def _employee_pay_baseline(department=None, branch=None, designation=None, emplo
         filters["employment_type"] = ["like", f"%{employment_type}%"]
         resolved["employment_type"] = employment_type
     extra = [f for f in ("department", "designation", "branch") if meta.has_field(f)]
-    emps = frappe.get_all("Employee", filters=filters, fields=["name"] + extra + fields, limit_page_length=MAX_SCAN)
+    if not _readable("Employee"):
+        raise ToolError("You do not have permission to read Employee.")
+    emps = frappe.get_list("Employee", filters=filters, fields=["name"] + extra + fields, limit_page_length=MAX_SCAN)
 
     def summary(items):
         out = {"employees": len(items)}

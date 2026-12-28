@@ -46,7 +46,7 @@
 			.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
 			.replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
 			.replace(/(^|[\s(])_([^_\s][^_]*?)_(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
-			.replace(/\[([^\]]+)\]\((\/[^)]*)\)/g, (m, label, url) =>
+			.replace(/\[([^\]]+)\]\((\/(?![\/\\])[^)]*)\)/g, (m, label, url) =>
 				'<a href="' + encodeURI(url.trim()).replace(/"/g, "%22") + '" class="ats-ai-link">' + label + "</a>");
 		while (i < lines.length) {
 			const line = lines[i];

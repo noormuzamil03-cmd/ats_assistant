@@ -5,7 +5,7 @@ import time
 import frappe
 from frappe.utils import add_days, cstr, getdate, now_datetime, nowdate
 
-from ats_assistant.assistant import audit, llm, tools, understand
+from ats_assistant.assistant import audit, learning, llm, tools, understand
 
 MAX_STEPS = 8
 NUDGE_STEP = 5   # after this many rounds the AI is told to answer with what it has
@@ -345,6 +345,18 @@ def pick_datasets(answer, datasets):
     return out
 
 
+def _user_text(question, history):
+    """Everything the user really typed in this chat (used to check e-mail addresses: an address that only
+    appears inside ERP data can never be used to send company data out)."""
+    parts = [cstr(question)]
+    try:
+        hist = json.loads(history) if isinstance(history, str) else (history or [])
+        parts += [cstr(h.get("content")) for h in hist if isinstance(h, dict) and h.get("role") == "user"]
+    except Exception:
+        pass
+    return "\n".join(parts)[:20000].lower()
+
+
 @frappe.whitelist()
 def ask(question: str, history: str | None = None, voice: str | int | None = None, rid: str | None = None,
         context: str | None = None):
@@ -358,6 +370,7 @@ def ask(question: str, history: str | None = None, voice: str | int | None = Non
     calls = []
     frappe.local.ats_ai_datasets = []
     frappe.local.ats_ai_actions = []
+    frappe.local.ats_ai_user_text = _user_text(question, history)
     page_rule, page_label = _page_context(context)
     result = _answer(question, history, calls, cstr(rid)[:40], page_rule)
     if not result.get("error"):
@@ -536,6 +549,8 @@ def _answer(question, history, calls, rid=None, page_rule=""):
             hints = []
         if hints:
             extra += "Matched in this ERP:\n- " + "\n- ".join(hints) + "\n"
+        # 3) questions like this one that people rated 👍 / 👎 before (learning from feedback)
+        extra += learning.examples(question + " " + (und["request"] if und else ""))
     want = text_lang(question)
     if not chat_only or want != "en":
         extra += "\nREPLY LANGUAGE: " + LANG_NAMES.get(want, "the user's language") + \
@@ -689,7 +704,7 @@ def get_dataset(id: str):
     _allowed()
     data = tools.get_dataset(id)
     if not data:
-        frappe.throw("This list is no longer available (lists are kept for 48 hours). Please ask again.")
+        frappe.throw("This list is no longer available (lists are kept for 24 hours). Please ask again.")
     return {k: data.get(k) for k in ("title", "columns", "rows", "total", "doctype", "link_col")}
 
 
@@ -699,7 +714,7 @@ def export_dataset(id: str, title: str | None = None):
     _allowed()
     data = tools.get_dataset(id)
     if not data:
-        frappe.throw("This list is no longer available (lists are kept for 48 hours). Please ask again.")
+        frappe.throw("This list is no longer available (lists are kept for 24 hours). Please ask again.")
     return export_table(json.dumps([data["columns"]] + data["rows"], default=str), title or data.get("title"))
 
 
@@ -735,4 +750,5 @@ def feedback(log: str, value: str, note: str | None = None):
         values["feedback_note"] = cstr(note)[:1000]
     if values:
         frappe.db.set_value("ATS AI Log", log, values, update_modified=False)
+        learning.forget_cache()
     return {"ok": 1}

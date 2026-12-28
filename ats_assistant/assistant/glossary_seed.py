@@ -1,0 +1,49 @@
+"""Starter company words for ATS (teaches the assistant the words people really use).
+
+Run once per site (safe to run again: existing words are never changed or removed):
+    bench --site SITE execute ats_assistant.assistant.glossary_seed.run
+Departments, branches and designations are matched automatically; only extra words are needed here.
+Add or fix words any time in /app/ats-ai-glossary, or tell the chat "X matlab Y" (System Manager).
+"""
+
+import frappe
+
+WORDS = [
+    ("hazri", "attendance (Attendance / Employee Checkin)"),
+    ("haazri", "attendance (Attendance / Employee Checkin)"),
+    ("ghair hazir", "absent employees (attendance_summary, show = absent)"),
+    ("chutti", "leave (Leave Application / leave balance)"),
+    ("chhutti", "leave (Leave Application / leave balance)"),
+    ("OT", "overtime"),
+    ("card no", "the employee's attendance card number = Employee field attendance_device_id"),
+    ("card number", "the employee's attendance card number = Employee field attendance_device_id"),
+    ("WO", "Work Order Slip (maintenance work order), never manufacturing Work Order"),
+    ("completion", "Work Order Completion (workflow_state: Pending Approval / Rework Required / Approved)"),
+    ("VRR", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
+    ("gaari repair", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
+    ("vehicle repair", "Vehicle Repair Request (DocType 'Vehicle Repair Request'); awaiting repair = submitted "
+                       "with no repair_date"),
+    ("courier", "Courier Inward (received at the gate) / Courier Outward (sent out) DocTypes"),
+    ("parcel", "Courier Inward (received at the gate) / Courier Outward (sent out) DocTypes"),
+    ("HSE", "HSE Register (DocType 'HSE Register') and Work Permit"),
+    ("permit", "Work Permit (DocType 'Work Permit', workflow_state shows the step)"),
+    ("mechanical", "the Mechanical departments: Mechanical-1, Mechanical-2, Mechanical-3, Mechanical-4"),
+    ("calender", "the Calender departments Calender-1 to Calender-9"),
+    ("wet", "the WET departments: WET-1, WET-2, WET-3"),
+]
+
+
+def run():
+    if not frappe.db.exists("DocType", "ATS AI Glossary"):
+        print("ATS AI Glossary is not installed yet: run bench migrate first.")
+        return
+    added = 0
+    for term, meaning in WORDS:
+        if frappe.db.exists("ATS AI Glossary", {"term": term}):
+            continue
+        frappe.get_doc({"doctype": "ATS AI Glossary", "term": term, "meaning": meaning, "enabled": 1}).insert(
+            ignore_permissions=True)
+        added += 1
+    frappe.db.commit()
+    frappe.cache().delete_value("ats_ai_glossary")
+    print(f"Glossary: {added} new words added ({len(WORDS) - added} were already there).")
