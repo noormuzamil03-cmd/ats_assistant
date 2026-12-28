@@ -68,6 +68,20 @@ def _table(rows, cols, labels):
     return "\n".join(out)
 
 
+def _greeting(q, lang):
+    """Hi / salam / thanks need no AI."""
+    low = cstr(q).lower()
+    name = (frappe.utils.get_fullname(frappe.session.user) or "").split(" ")[0]
+    if any(w in low for w in ("thank", "shukriya", "شکریہ")):
+        return {"urdu": "آپ کا شکریہ! کچھ اور پوچھنا ہو تو بتائیں۔", "en": "You're welcome! Ask me anything else."}.get(
+            lang, "Koi baat nahi! Kuch aur poochhna ho to batayein.")
+    if lang == "urdu":
+        return f"وعلیکم السلام {name}! میں ٹھیک ہوں۔ حاضری، ورک آرڈرز، ملازمین یا رپورٹس کے بارے میں پوچھیں۔"
+    if lang == "en":
+        return f"Hi {name}! Ask me about attendance, work orders, employees or reports."
+    return f"Walaikum assalam {name}! Main theek hoon. Attendance, work orders, employees ya reports ke baare mein poochhein."
+
+
 def answer(question):
     """-> answer text, or None when this question needs the AI."""
     if not _enabled():
@@ -76,6 +90,10 @@ def answer(question):
     from ats_assistant.assistant.api import text_lang
 
     q = cstr(question)
+    from ats_assistant.assistant.api import _is_chat
+
+    if _is_chat(q) or re.fullmatch(r"\s*(السلام|اسلام|سلام|شکریہ|آپ کیسے ہیں)[\s\S]{0,40}", q):
+        return _greeting(q, text_lang(q))
     if OTHER_PERIOD.search(q) or len(q) > 160:
         return None
     lang = text_lang(q)
