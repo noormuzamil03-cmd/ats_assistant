@@ -136,7 +136,17 @@ def _safe_fields(meta, fields):
         if f in allowed or (df and df.fieldtype != "Password" and df.fieldtype not in LAYOUT_TYPES):
             out.append(f)
         else:
-            raise ToolError(f"Field '{f}' does not exist in {meta.name}. Use describe_doctype first.")
+            import difflib
+
+            names = [d.fieldname for d in meta.fields if d.fieldtype not in LAYOUT_TYPES and not _sensitive(d.fieldname)]
+            labels = {cstr(d.label).lower(): d.fieldname for d in meta.fields
+                      if d.label and d.fieldtype not in LAYOUT_TYPES and not _sensitive(d.fieldname)}
+            close = difflib.get_close_matches(f, names, n=4, cutoff=0.45)
+            close += [labels[x] for x in difflib.get_close_matches(f.lower().replace("_", " "), list(labels), n=3,
+                                                                   cutoff=0.45)]
+            hint = (" Similar fields: " + ", ".join(dict.fromkeys(close)) + ".") if close else ""
+            raise ToolError(f"Field '{f}' does not exist in {meta.name}.{hint} Use describe_doctype('{meta.name}') "
+                            "for the real field names.")
     return out
 
 
@@ -147,38 +157,152 @@ def _filters(value):
         try:
             value = json.loads(value)
         except Exception:
-            raise ToolError("filters must be a JSON object or a list like [[field, operator, value]].")
+            pass   # SQL-like text such as "work_status != 'Completed'": _normal_filters reads it
     return _fix_between(_normal_filters(value))
 
 
+OPERATORS = {"=", "!=", ">", "<", ">=", "<=", "like", "not like", "in", "not in", "between", "is", "timespan",
+             "descendants of", "ancestors of", "not descendants of", "not ancestors of", "descendants of (inclusive)"}
+SQLISH = re.compile(r"""^\s*`?([A-Za-z_][\w.]*)`?\s*(!=|<>|>=|<=|==|=|>|<|not\s+like|like|not\s+in|in|is\s+not|is|between)"""
+                    r"""\s*(.*?)\s*$""", re.I)
+JOINERS = {"and", "&&", "&", ","}
+
+
+def _unquote(v):
+    v = cstr(v).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"`":
+        v = v[1:-1]
+    return v
+
+
+def _from_sql(text):
+    """"work_status != 'Completed'" / "date between '2026-01-01' and '2026-01-31'" -> [field, op, value]."""
+    m = SQLISH.match(cstr(text))
+    if not m:
+        return None
+    field, op, rest = m.group(1).split(".")[-1], re.sub(r"\s+", " ", m.group(2).lower()), m.group(3)
+    op = {"<>": "!=", "==": "="}.get(op, op)
+    if op in ("is", "is not"):
+        null = "null" in rest.lower() or "not set" in rest.lower() or rest.strip() in ("", "''")
+        return [field, "is", ("not set" if op == "is" else "set") if null else "set"]
+    if op == "between":
+        parts = re.split(r"\s+and\s+", rest, flags=re.I)
+        return [field, "between", [_unquote(parts[0]), _unquote(parts[-1])]]
+    if op in ("in", "not in"):
+        items = [_unquote(x) for x in rest.strip().strip("()[]").split(",") if x.strip()]
+        return [field, op, items]
+    return [field, op, _unquote(rest)]
+
+
+def _is_doctype(v):
+    try:
+        return isinstance(v, str) and bool(frappe.db.exists("DocType", v))
+    except Exception:
+        return False
+
+
+def _row(f):
+    """One filter row in any shape -> [field, op, value] or [doctype, field, op, value]."""
+    f = list(f)
+    if len(f) == 1:
+        return _row_from_text(f[0])
+    if len(f) == 2:
+        if isinstance(f[1], (list, tuple)) and f[1] and cstr(f[1][0]).lower() in OPERATORS:
+            return [f[0], *f[1]] if len(f[1]) == 2 else [f[0], f[1][0], list(f[1][1:])]
+        return [f[0], "=", f[1]]
+    if len(f) >= 4 and _is_doctype(f[0]):
+        return _row(f[1:]) and [f[0]] + _row(f[1:])
+    op = cstr(f[1]).lower().strip()
+    if op == "between" and len(f) >= 4:
+        return [f[0], "between", [f[2], f[-1]]]
+    if len(f) == 3:
+        return [f[0], {"<>": "!=", "==": "="}.get(op, f[1]), f[2]]
+    raise ToolError(f"Filter {json.dumps(f, default=str)[:120]} is not understood: use [field, operator, value].")
+
+
+def _row_from_text(text):
+    t = cstr(text).strip()
+    if t.startswith("["):
+        try:
+            return _row(json.loads(t))
+        except ToolError:
+            raise
+        except Exception:
+            pass
+    row = _from_sql(t)
+    if not row:
+        raise ToolError(f"Filter '{t[:80]}' is not understood: use [field, operator, value], "
+                        "e.g. [[\"work_status\", \"!=\", \"Completed\"]].")
+    return row
+
+
 def _normal_filters(value):
-    """Shapes the AI sends -> what Frappe expects:
-    ["docstatus", "!=", 2]          -> [["docstatus", "!=", 2]]   (one filter without the outer list)
-    {"status": "Active"}            -> unchanged
-    [{"status": "Active"}, [...]]   -> the dict parts become [field, "=", value] rows
-    anything else (a number, text)  -> a clear error for the AI instead of a crash."""
+    """Every shape the AI sends -> a list of [field, operator, value] rows (or a dict, unchanged):
+    ["docstatus", "!=", 2]                          one row without the outer list
+    [["a", "=", 1], "and", ["b", "!=", 2]]           "and" between rows
+    ["a", "=", 1, "and", "b", "!=", 2]               one flat list
+    "work_status != 'Completed' and docstatus != 2"  SQL-like text
+    [{"status": "Open"}], ["status", ["in", [..]]]   dict rows / value with operator
+    ["date", "between", "2026-01-01", "2026-01-31"]  between with two loose dates
+    Anything else -> a clear error for the AI (never a crash)."""
     if isinstance(value, dict):
-        return value
-    if isinstance(value, (list, tuple)):
-        value = list(value)
-        if value and isinstance(value[0], str) and len(value) in (2, 3, 4):
-            if len(value) == 2:
-                value = [[value[0], *value[1]] if isinstance(value[1], (list, tuple)) else [value[0], "=", value[1]]]
+        out = {}
+        for k, v in value.items():
+            if isinstance(v, str) and SQLISH.match(f"{k} {v}") and re.match(r"^\s*(!=|<>|>=|<=|>|<|not |like |is |in )",
+                                                                          v, re.I):
+                row = _from_sql(f"{k} {v}")
+                out[k] = row[1:] if row else v
             else:
-                value = [value]
-        out = []
-        for f in value:
-            if isinstance(f, dict):
-                out += [[k, "=", v] if not isinstance(v, (list, tuple)) else [k, *v] for k, v in f.items()]
-            elif isinstance(f, (list, tuple)) and len(f) >= 2:
-                if len(f) >= 3:
-                    out.append(list(f))
-                else:
-                    out.append([f[0], *f[1]] if isinstance(f[1], (list, tuple)) else [f[0], "=", f[1]])
-            else:
-                raise ToolError("Each filter must look like [field, operator, value], e.g. [[\"docstatus\", \"!=\", 2]].")
+                out[k] = v
         return out
-    raise ToolError("filters must be an object like {\"status\": \"Active\"} or a list like [[field, operator, value]].")
+    if isinstance(value, str):
+        parts = [p for p in re.split(r"\s+and\s+(?![^']*'\s*$)", value, flags=re.I) if p.strip()]
+        if " between " in value.lower():
+            parts = [value]
+        return [_row_from_text(p) for p in parts]
+    if not isinstance(value, (list, tuple)):
+        raise ToolError("filters must be an object like {\"status\": \"Active\"} or a list like [[field, operator, value]].")
+    value = list(value)
+    if not value:
+        return []
+    # one row without the outer list: ["status", ["in", [...]]] / ["Work Order Slip", "docstatus", "!=", 2]
+    if isinstance(value[0], str) and " " not in value[0].strip() and 2 <= len(value) <= 4 \
+            and not any(cstr(x).lower() in JOINERS for x in value if not isinstance(x, (list, tuple, dict))):
+        return [_row(value)]
+    # one flat list: split it into rows at "and"
+    if all(not isinstance(x, (list, tuple, dict)) for x in value) and not (len(value) == 1):
+        if any(cstr(x).lower() in JOINERS for x in value):
+            rows, cur = [], []
+            for x in value:
+                if cstr(x).lower() in JOINERS:
+                    if cur:
+                        rows.append(cur)
+                    cur = []
+                else:
+                    cur.append(x)
+            if cur:
+                rows.append(cur)
+            return [_row(r) for r in rows]
+        if all(isinstance(x, str) and SQLISH.match(x) and len(x.split()) >= 2 for x in value):
+            return [_row_from_text(x) for x in value]     # ["a != 1", "b = 2"]
+        return [_row(value)]
+    out = []
+    for f in value:
+        if isinstance(f, dict):
+            for k, v in _normal_filters(f).items():
+                out.append([k, *v] if isinstance(v, (list, tuple)) and v and cstr(v[0]).lower() in OPERATORS
+                           else [k, "=", v])
+        elif isinstance(f, (list, tuple)):
+            items = list(f)
+            if any(cstr(x).lower() == "and" for x in items):
+                out += _normal_filters(items)
+            else:
+                out.append(_row(items))
+        elif cstr(f).lower() in JOINERS:
+            continue
+        else:
+            out.append(_row_from_text(f))
+    return out
 
 
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?")
@@ -365,7 +489,24 @@ def _not_cancelled(meta, filters):
     return filters, False
 
 
+AGG_FIELD = re.compile(r"^\s*(count|sum|avg|min|max)\s*\(\s*`?([\w*]+)`?\s*\)(?:\s+as\s+\w+)?\s*$", re.I)
+
+
 def query_records(doctype, filters=None, fields=None, order_by=None, limit=20, parent_doctype=None):
+    # "sum(net_pay) as total" inside fields = a total: answer it with aggregate (exact, in the database)
+    wanted = [cstr(f) for f in (fields or [])] if isinstance(fields, (list, tuple)) else \
+        [x.strip() for x in cstr(fields).split(",") if x.strip()]
+    aggs = [AGG_FIELD.match(f) for f in wanted if AGG_FIELD.match(f)]
+    if aggs:
+        plain = [f for f in wanted if not AGG_FIELD.match(f)]
+        m = aggs[0]
+        fn, fld = m.group(1).lower(), m.group(2)
+        res = aggregate(doctype, function=fn, field=None if fn == "count" or fld == "*" else fld, filters=filters,
+                        group_by=plain[0] if plain else None, parent_doctype=parent_doctype)
+        if len(aggs) > 1:
+            res["note_more"] = "Only the first total was worked out; ask aggregate again for the others."
+        return res
+    fields = wanted or None
     meta = _check_doctype(doctype, parent_doctype)
     if meta.issingle:
         return get_document(meta.name, meta.name)
@@ -2084,6 +2225,7 @@ def _company_doctype(args):
 
 
 def run_tool(name, args):
+    name = cstr(name).strip()
     fn = FUNCTIONS.get(name)
     if not fn:
         return json.dumps({"error": f"Unknown tool {name}"})

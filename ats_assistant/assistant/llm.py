@@ -375,6 +375,9 @@ def _openai_compatible(p, system, messages, tools, patient=True):
                 args = json.loads(args)
             except Exception:
                 args = {}
-        calls.append({"id": tc.get("id") or f"call_{i}_{fn.get('name')}", "name": fn.get("name"), "args": args,
+        if not isinstance(args, dict):
+            args = {}
+        name = cstr(fn.get("name")).strip()   # some models put a space before the tool name
+        calls.append({"id": tc.get("id") or f"call_{i}_{name}", "name": name, "args": args,
                       "extra": tc.get("extra_content")})
     return {"text": (msg.get("content") or "").strip(), "tool_calls": calls}
