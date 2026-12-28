@@ -72,6 +72,30 @@ GREET = re.compile(r"^\W*(hi|hello|hey|salam|slam|assalam\w*|aoa|thanks?|thank y
                    r"how are you|good (morning|evening|afternoon))\b[\w\s?!.,]{0,25}$", re.I)
 
 
+HELP = re.compile(r"\b(kya kya|kia kia|kya kar sakt|kia kr skt|kya bta sakt|kia bta skt|kya bata sakt|what can you|"
+                  r"what do you do|help|madad|features|tum kya ho|aap kya ho|ap kya ho)\b", re.I)
+
+
+def _capabilities(lang):
+    if lang == "en":
+        return ("I can answer from the ERP, for example:\n"
+                "- **Employees**: how many, by department, who is who\n"
+                "- **Attendance**: present / absent / late today or any day, missing check-outs, charts\n"
+                "- **Leave** balance of an employee\n"
+                "- **Work orders**: total, open, urgent, lists, pending approvals\n"
+                "- **Reports**, stock, salary slips and what-if calculations\n"
+                "- **Automations**: e.g. \"send me the absent list every day at 10\" or reminders\n"
+                "Ask in English, Roman Urdu or Urdu, by typing or with the mic.")
+    return ("Main ERP se ye sab bata sakta hoon, maslan:\n"
+            "- **Employees**: kitne hain, department-wise, kaun kaun\n"
+            "- **Attendance**: aaj ya kisi bhi din present / absent / late, missing check-out, chart\n"
+            "- **Leave** balance kisi employee ki\n"
+            "- **Work orders**: total, open, urgent, list, pending approvals\n"
+            "- **Reports**, stock, salary slips aur \"agar ... to?\" wale hisaab\n"
+            "- **Automations**: maslan \"roz 10 baje absent list bhejo\" ya yaad dihani\n"
+            "English, Roman Urdu ya Urdu mein likh kar ya mic se poochhein.")
+
+
 def _greeting(q, lang):
     """Hi / salam / thanks need no AI."""
     low = cstr(q).lower()
@@ -105,6 +129,8 @@ def answer(question):
         if lang == "en" and re.search(r"\b(salam|assalam\w*|aoa|shukriya|bhai|kaise|kese|jee|ji)\b", q, re.I):
             lang = "roman"
         return _greeting(q, lang)
+    if HELP.search(q) and len(q) < 80:
+        return _capabilities(text_lang(q))
     if OTHER_PERIOD.search(q) or len(q) > 160:
         return None
     lang = text_lang(q)

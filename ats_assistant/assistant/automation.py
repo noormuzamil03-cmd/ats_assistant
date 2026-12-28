@@ -198,6 +198,14 @@ def run_one(name, manual=False):
                                                     "run_count": cint(doc.run_count) + 1}, update_modified=False)
                 frappe.db.commit()
                 return
+            if error:   # still busy after every try: a plain message instead of the technical error
+                roman = cstr(doc.question) and __import__(
+                    "ats_assistant.assistant.api", fromlist=["text_lang"]).text_lang(doc.question) != "en"
+                answer = ("AI ki aaj ki free limit khatam hai, is liye ye sawal abhi nahi ho saka. Thodi der baad "
+                          "dobara poochhein." if roman else
+                          "The AI's free limit for today is used up, so this question could not be answered yet. "
+                          "Please ask again a little later.")
+                error = ""
             deliver(doc, user, answer, error, datasets)
             frappe.delete_doc(DOCTYPE, name, ignore_permissions=True, force=True)
             frappe.db.commit()
