@@ -68,6 +68,10 @@ def _table(rows, cols, labels):
     return "\n".join(out)
 
 
+GREET = re.compile(r"^\W*(hi|hello|hey|salam|slam|assalam\w*|aoa|thanks?|thank you|shukriya|kaise ho|kese ho|"
+                   r"how are you|good (morning|evening|afternoon))\b[\w\s?!.,]{0,25}$", re.I)
+
+
 def _greeting(q, lang):
     """Hi / salam / thanks need no AI."""
     low = cstr(q).lower()
@@ -96,8 +100,11 @@ def answer(question):
     q = cstr(question)
     from ats_assistant.assistant.api import _is_chat
 
-    if _is_chat(q) or re.fullmatch(r"\s*(السلام|اسلام|سلام|شکریہ|آپ کیسے ہیں)[\s\S]{0,40}", q):
-        return _greeting(q, text_lang(q))
+    if _is_chat(q) or GREET.match(q) or re.fullmatch(r"\s*(السلام|اسلام|سلام|شکریہ|آپ کیسے ہیں)[\s\S]{0,40}", q):
+        lang = text_lang(q)
+        if lang == "en" and re.search(r"\b(salam|assalam\w*|aoa|shukriya|bhai|kaise|kese|jee|ji)\b", q, re.I):
+            lang = "roman"
+        return _greeting(q, lang)
     if OTHER_PERIOD.search(q) or len(q) > 160:
         return None
     lang = text_lang(q)
