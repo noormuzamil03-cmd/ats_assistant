@@ -390,6 +390,8 @@ def _when_busy(question, result, calls):
         quick = None
     if quick:
         calls.append({"tool": "offline_answer", "args": {}, "error": ""})
+        if _is_chat(question):   # a greeting needs no note
+            return {"answer": quick, "tools": ["offline_answer"], "provider": "ERP (no AI)"}
         note = ("_(AI abhi busy hai, is liye ye jawab seedha ERP se diya gaya hai.)_" if roman else
                 "_(The AI is busy, so this answer comes straight from the ERP.)_")
         return {"answer": quick + "\n\n" + note, "tools": ["offline_answer"], "provider": "ERP (no AI)"}

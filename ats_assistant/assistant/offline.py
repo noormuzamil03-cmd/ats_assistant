@@ -77,9 +77,13 @@ def _greeting(q, lang):
             lang, "Koi baat nahi! Kuch aur poochhna ho to batayein.")
     if lang == "urdu":
         return f"وعلیکم السلام {name}! میں ٹھیک ہوں۔ حاضری، ورک آرڈرز، ملازمین یا رپورٹس کے بارے میں پوچھیں۔"
+    fine = bool(re.search(r"\b(how are|how r u|kaise|kese|kaisay|kya haal|kia haal)\b", low)) or "کیسے" in low
     if lang == "en":
-        return f"Hi {name}! Ask me about attendance, work orders, employees or reports."
-    return f"Walaikum assalam {name}! Main theek hoon. Attendance, work orders, employees ya reports ke baare mein poochhein."
+        return (f"I'm fine, thank you {name}! " if fine else f"Hi {name}! ") + \
+            "Ask me about attendance, work orders, employees or reports."
+    hello = "Walaikum assalam" if re.search(r"\b(salam|assalam|aoa|slam)", low) else "Assalam o alaikum"
+    return (f"{hello} {name}! " + ("Main theek hoon, shukriya. " if fine else "") +
+            "Attendance, work orders, employees ya reports ke baare mein poochhein.")
 
 
 def answer(question):
