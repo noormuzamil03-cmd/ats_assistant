@@ -236,6 +236,92 @@ def _row_from_text(text):
     return row
 
 
+def _split_and(text):
+    """'a >= 1 and b <= 2' -> ['a >= 1', 'b <= 2'], but 'd between x and y' stays one part."""
+    parts, out = re.split(r"\s+and\s+", cstr(text), flags=re.I), []
+    for p in parts:
+        if out and re.search(r"\bbetween\b", out[-1], re.I) and not re.search(r"\bbetween\b.+\band\b", out[-1], re.I):
+            out[-1] = out[-1] + " and " + p
+        else:
+            out.append(p)
+    return [p for p in out if p.strip()]
+
+
+def _text_rows(text):
+    """Any filter text -> rows: '["a","=",1], ["b","=",2]' / "a != 1 and b = 2" / one row."""
+    t = cstr(text).strip()
+    if t.startswith("["):
+        for candidate in (t, "[" + t + "]"):
+            try:
+                data = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(data, list) and data and all(isinstance(x, list) for x in data):
+                return [_row(x) for x in data]
+            if isinstance(data, list):
+                return [_row(data)]
+    return [_row_from_text(p) for p in _split_and(t)]
+
+
+def _walk(items):
+    """A flat or mixed list: ["docstatus","!=",2,"start_date",">=","2026-12-01", ["x","=",1], "and", ...]."""
+    out, i, n = [], 0, len(items)
+    while i < n:
+        x = items[i]
+        if isinstance(x, dict):
+            d = _normal_filters(x)
+            if isinstance(d, dict):
+                out += [[k, *v] if isinstance(v, (list, tuple)) and v and cstr(v[0]).lower() in OPERATORS
+                        else [k, "=", v] for k, v in d.items()]
+            else:
+                out += d
+            i += 1
+        elif isinstance(x, (list, tuple)):
+            x = list(x)
+            if any(cstr(y).lower() in JOINERS for y in x if not isinstance(y, (list, tuple, dict))) or \
+                    any(isinstance(y, (list, dict)) and not (k == len(x) - 1 or (k == 1 and len(x) == 2))
+                        for k, y in enumerate(x)):
+                out += _walk(x)     # several rows packed in one list
+            else:
+                out.append(_row(x))
+            i += 1
+        elif cstr(x).lower().strip() in JOINERS:
+            i += 1
+        elif isinstance(x, str) and (x.strip().startswith(("[", "{")) or (len(x.split()) >= 2 and SQLISH.match(x))):
+            if x.strip().startswith("{"):
+                try:
+                    out += _normal_filters([json.loads(x)])
+                    i += 1
+                    continue
+                except Exception:
+                    pass
+            out += _text_rows(x)
+            i += 1
+        elif i + 2 < n + 1 and i + 1 < n and cstr(items[i + 1]).lower().strip() in OPERATORS and i + 2 < n:
+            op = cstr(items[i + 1]).lower().strip()
+            if op == "between" and isinstance(items[i + 2], (list, tuple)):
+                out.append([x, "between", list(items[i + 2])])
+                i += 3
+            elif op == "between" and i + 3 < n:
+                out.append([x, "between", [items[i + 2], items[i + 3]]])
+                i += 4
+            else:
+                out.append([x, op, items[i + 2]])
+                i += 3
+        elif i + 1 < n and isinstance(items[i + 1], (list, tuple)) and items[i + 1] and \
+                cstr(items[i + 1][0]).lower() in OPERATORS:
+            out.append(_row([x, list(items[i + 1])]))
+            i += 2
+        elif i + 1 < n and not isinstance(items[i + 1], (list, tuple, dict)) and \
+                cstr(items[i + 1]).lower() not in OPERATORS:
+            out.append([x, "=", items[i + 1]])
+            i += 2
+        else:
+            raise ToolError(f"Filter near '{cstr(x)[:40]}' is not understood: use [[field, operator, value], ...], "
+                            "e.g. [[\"docstatus\", \"=\", 1], [\"start_date\", \">=\", \"2026-12-01\"]].")
+    return out
+
+
 def _normal_filters(value):
     """Every shape the AI sends -> a list of [field, operator, value] rows (or a dict, unchanged):
     ["docstatus", "!=", 2]                          one row without the outer list
@@ -247,7 +333,20 @@ def _normal_filters(value):
     Anything else -> a clear error for the AI (never a crash)."""
     if isinstance(value, dict):
         if any(cstr(k).strip().startswith("[") for k in value):   # {'["a","=",1]': ...} -> rows
-            return [_row_from_text(k) if cstr(k).strip().startswith("[") else [k, "=", v] for k, v in value.items()]
+            rows = []
+            for k, v in value.items():
+                rows += _text_rows(k) if cstr(k).strip().startswith("[") else [[k, "=", v]]
+            return rows
+        if any(isinstance(v, str) and re.search(r"\s+and\s+", v, re.I) and not re.search(r"\bbetween\b", v, re.I)
+               and re.match(r"^\s*(!=|<>|>=|<=|>|<|=)", v) for v in value.values()):
+            rows = []
+            for k, v in value.items():
+                if isinstance(v, str) and re.match(r"^\s*(!=|<>|>=|<=|>|<|=)", v):
+                    rows += _text_rows(f"{k} {v}")
+                else:
+                    rows.append([k, *v] if isinstance(v, (list, tuple)) and v and cstr(v[0]).lower() in OPERATORS
+                                else [k, "=", v])
+            return rows
         out = {}
         for k, v in value.items():
             if isinstance(v, str) and SQLISH.match(f"{k} {v}") and re.match(r"^\s*(!=|<>|>=|<=|>|<|not |like |is |in )",
@@ -258,73 +357,20 @@ def _normal_filters(value):
                 out[k] = v
         return out
     if isinstance(value, str):
-        parts = [p for p in re.split(r"\s+and\s+(?![^']*'\s*$)", value, flags=re.I) if p.strip()]
-        if " between " in value.lower():
-            parts = [value]
-        return [_row_from_text(p) for p in parts]
+        return _text_rows(value)
     if not isinstance(value, (list, tuple)):
         raise ToolError("filters must be an object like {\"status\": \"Active\"} or a list like [[field, operator, value]].")
     value = list(value)
     if not value:
         return []
-    # every item is a row written as text: ['["work_status","!=","Completed"]', "docstatus != 2"]
-    def row_text(x):
-        x = cstr(x).strip() if isinstance(x, str) else ""
-        return x.startswith(("[", "{")) or (len(x.split()) >= 2 and bool(SQLISH.match(x)))
-    if all(isinstance(x, str) and (row_text(x) or x.lower() in JOINERS) for x in value):
-        out = []
-        for x in value:
-            if x.lower() in JOINERS:
-                continue
-            if x.strip().startswith("{"):
-                try:
-                    out += _normal_filters([json.loads(x)])
-                    continue
-                except ToolError:
-                    raise
-                except Exception:
-                    pass
-            out.append(_row_from_text(x))
-        return out
     # one row without the outer list: ["status", ["in", [...]]] / ["Work Order Slip", "docstatus", "!=", 2]
-    if isinstance(value[0], str) and " " not in value[0].strip() and not value[0].strip().startswith(("[", "{")) \
-            and 2 <= len(value) <= 4 \
-            and not any(cstr(x).lower() in JOINERS for x in value if not isinstance(x, (list, tuple, dict))):
-        return [_row(value)]
-    # one flat list: split it into rows at "and"
-    if all(not isinstance(x, (list, tuple, dict)) for x in value) and not (len(value) == 1):
-        if any(cstr(x).lower() in JOINERS for x in value):
-            rows, cur = [], []
-            for x in value:
-                if cstr(x).lower() in JOINERS:
-                    if cur:
-                        rows.append(cur)
-                    cur = []
-                else:
-                    cur.append(x)
-            if cur:
-                rows.append(cur)
-            return [_row(r) for r in rows]
-        if all(isinstance(x, str) and SQLISH.match(x) and len(x.split()) >= 2 for x in value):
-            return [_row_from_text(x) for x in value]     # ["a != 1", "b = 2"]
-        return [_row(value)]
-    out = []
-    for f in value:
-        if isinstance(f, dict):
-            for k, v in _normal_filters(f).items():
-                out.append([k, *v] if isinstance(v, (list, tuple)) and v and cstr(v[0]).lower() in OPERATORS
-                           else [k, "=", v])
-        elif isinstance(f, (list, tuple)):
-            items = list(f)
-            if any(cstr(x).lower() == "and" for x in items):
-                out += _normal_filters(items)
-            else:
-                out.append(_row(items))
-        elif cstr(f).lower() in JOINERS:
-            continue
-        else:
-            out.append(_row_from_text(f))
-    return out
+    if isinstance(value[0], str) and (" " not in value[0].strip() or _is_doctype(value[0])) \
+            and not value[0].strip().startswith(("[", "{")) \
+            and 2 <= len(value) <= 4 and not any(cstr(x).lower() in JOINERS for x in value
+                                                 if not isinstance(x, (list, tuple, dict))):
+        if not (len(value) == 4 and not _is_doctype(value[0]) and cstr(value[1]).lower() != "between"):
+            return [_row(value)]
+    return _walk(value)
 
 
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?")

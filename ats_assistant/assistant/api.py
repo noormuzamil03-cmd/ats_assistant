@@ -345,6 +345,26 @@ def pick_datasets(answer, datasets):
     return out
 
 
+LIST_Q = re.compile(r"\b(list|lists|kon kon|kaun kaun|names?|naam|sab ke|show me|dikhao|table)\b", re.I)
+
+
+def _with_table(question, answer, datasets):
+    """A list was asked but the answer has no table: add the first rows of the list (the full list stays under
+    View all / Excel)."""
+    text = cstr(answer)
+    if not LIST_Q.search(cstr(question)) or "|" in text or not datasets:
+        return answer
+    ds = next((d for d in datasets if len(d.get("rows") or []) >= 1 and d.get("columns")), None)
+    if not ds:
+        return answer
+    cols = ds["columns"][:5]
+    lines = ["| " + " | ".join(cstr(c) for c in cols) + " |", "|" + "---|" * len(cols)]
+    for row in ds["rows"][:15]:
+        lines.append("| " + " | ".join(cstr(v if v is not None else "").replace("|", "/").replace("\n", " ")[:60]
+                                       for v in row[:5]) + " |")
+    return text.rstrip() + "\n\n" + "\n".join(lines)
+
+
 def _user_text(question, history):
     """Everything the user really typed in this chat (used to check e-mail addresses: an address that only
     appears inside ERP data can never be used to send company data out)."""
@@ -410,6 +430,7 @@ def ask(question: str, history: str | None = None, voice: str | int | None = Non
             result["datasets"] = [d for d in frappe.local.ats_ai_datasets if "preview" in cstr(d.get("title"))][-1:]
         else:
             result["datasets"] = pick_datasets(result.get("answer"), frappe.local.ats_ai_datasets)
+            result["answer"] = _with_table(question, result.get("answer"), result["datasets"])
     log_id = audit.log(question=(f"[{page_label}] " if page_label else "") + question, answer=result.get("answer"),
                        calls=calls, provider=result.get("provider"), started=started, voice=voice,
                        error=result.get("error_text"))
@@ -632,7 +653,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                 text = reply["text"] or "Sorry, I could not find an answer."
                 # what-if answers must be worked out with the calculator (exact), not by the AI itself
                 if WHAT_IF.search(question) and "calculate" not in used and not asked_calc and \
-                        any(s.get("name") == "calculate" for s in schemas) and NUM_BIG.search(text) and \
+                        any(s.get("name") == "calculate" for s in schemas) and re.search(r"\d", text) and \
                         time.time() - started < MAX_SECONDS - 15:
                     asked_calc = True
                     calls.append({"tool": "calc_check", "args": {}, "error": ""})
@@ -681,7 +702,9 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                             + ", ".join(bad) + ". Get them with a tool (aggregate / calculate / query) or remove them. "
                             "Then give the corrected final answer only, in the same language as my question.")})
                         continue
-                return {"answer": _plain(_same_script(question, text)), "tools": used, "provider": provider}
+                text = _with_table(question, _plain(_same_script(question, text)),
+                                   pick_datasets(text, getattr(frappe.local, "ats_ai_datasets", None) or []))
+                return {"answer": text, "tools": used, "provider": provider}
             messages.append({"role": "assistant", "content": reply["text"], "tool_calls": reply["tool_calls"]})
             for tc in reply["tool_calls"]:
                 used.append(tc["name"])
