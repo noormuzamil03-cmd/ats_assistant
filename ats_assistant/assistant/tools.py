@@ -1202,7 +1202,7 @@ def _seconds(value):
     return parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-def attendance_summary(date=None, department=None, branch=None, show=None):
+def attendance_summary(date=None, department=None, branch=None, show=None, min_hours=None, limit=None):
     """Who is present / absent / late / on leave on one day, with department-wise counts."""
     if not _readable("Employee"):
         raise ToolError("You do not have permission to read Employee.")
@@ -1294,6 +1294,15 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
     absent = set(ids) - present - on_leave
     # attendance says Absent although the machine has punches for this day's shift (check these records)
     marked_absent = {e for e, a in att.items() if a.status == "Absent"} & set(punches) & everyone
+    # the ones that really did BOTH a check-in and a check-out (optionally at least min_hours apart)
+    both = {e for e in marked_absent if punches[e]["first_in"] and punches[e]["last_out"]}
+    gap_min = {e: int((get_datetime(punches[e]["last_out"]) - get_datetime(punches[e]["first_in"])).total_seconds()
+                      // 60) for e in both}
+    double = {e for e in both if gap_min[e] < 15}
+    if flt(min_hours) > 0:
+        in_and_out = {e for e in both if gap_min[e] >= flt(min_hours) * 60}
+    else:
+        in_and_out = both
 
     # late: attendance flag, otherwise first punch after shift start + grace
     late = {e for e, a in att.items() if cint(a.get("late_entry"))} & present
@@ -1314,6 +1323,19 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
 
     result.update({"present": len(present), "absent": len(absent), "on_leave": len(on_leave), "late": len(late & present),
                    "marked_absent_with_punch": len(marked_absent)})
+    if show and cstr(show).strip().lower() == "absent_with_punch":
+        result["absent_with_punch_counts"] = {
+            "check_in_and_check_out": len(in_and_out),
+            "of_these_double_punch_within_15_min": len(double & in_and_out),
+            "only_check_in_no_check_out": len({e for e in marked_absent if not punches[e]["last_out"]}),
+            "only_check_out_no_check_in": len({e for e in marked_absent if not punches[e]["first_in"]}),
+        }
+        if flt(min_hours) > 0:
+            result["absent_with_punch_counts"]["min_hours"] = flt(min_hours)
+        result["answer_rule"] = ("FINAL: absent_with_punch_list = employees marked Absent although they did a "
+                                 "check-in AND a check-out for this day's shift (night shift check-out is the next "
+                                 "morning). Answer from this list and these counts; mention the double punches and "
+                                 "the only-in / only-out counts. Do not query Attendance in_time / out_time.")
     if not resolved.get("department") or len(resolved["department"]) > 1:
         by_dept = {}
         for e, emp in emps.items():
@@ -1326,7 +1348,7 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
               [{"Department": k, "Present": v["present"], "Absent": v["absent"], "On Leave": v["on_leave"]}
                for k, v in result["by_department"].items()])
     groups = {"present": present, "absent": absent, "late": late & present, "on_leave": on_leave,
-              "absent_with_punch": marked_absent}
+              "absent_with_punch": in_and_out}
     show = cstr(show).strip().lower()
     if show in groups:
         rows = []
@@ -1340,8 +1362,7 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
                 if p.get("first_in") and p.get("last_out"):
                     gap = int((get_datetime(p["last_out"]) - get_datetime(p["first_in"])).total_seconds() // 60)
                 row["minutes_in_to_out"] = gap
-                row["note"] = ("no check-out" if not p.get("last_out") else "no check-in" if not p.get("first_in")
-                               else "in and out within 15 min (double punch?)" if gap is not None and gap < 15
+                row["note"] = ("in and out within 15 min (double punch?)" if gap is not None and gap < 15
                                else "check-in and check-out")
             rows.append(row)
         result[show + "_list"] = rows[:MAX_ROWS]
@@ -2141,6 +2162,8 @@ SCHEMAS = [
          "date": {"type": "string", "description": "YYYY-MM-DD, default today"},
          "department": {"type": "string"},
          "branch": {"type": "string"},
+         "min_hours": {"type": "number", "description": "only for absent_with_punch: at least this many hours "
+                                                         "between check-in and check-out (e.g. 4)"},
          "show": {"type": "string", "enum": ["present", "absent", "late", "on_leave", "absent_with_punch"],
                   "description": "also return the list of these employees; absent_with_punch = attendance marked "
                                  "Absent although they punched (check-in / check-out) for that day's shift"}}}},
