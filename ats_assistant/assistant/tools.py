@@ -1260,6 +1260,10 @@ def attendance_summary(date=None, department=None, branch=None, show=None, min_h
                                  filters={"employee": ["in", ids], "time": ["between", window]},
                                  fields=c_fields, order_by="time asc", limit_page_length=MAX_SCAN):
             belongs = getdate(c.get("shift_start")) if c.get("shift_start") else getdate(c.time)
+            # a punch more than 16 hours after its shift start cannot belong to that shift (wrong shift on the
+            # punch): count it on its own date
+            if c.get("shift_start") and (get_datetime(c.time) - get_datetime(c.shift_start)).total_seconds() > 16 * 3600:
+                belongs = getdate(c.time)
             if belongs != day:
                 continue
             if c.get("shift") and c.employee not in punch_shift:
@@ -1275,11 +1279,18 @@ def attendance_summary(date=None, department=None, branch=None, show=None, min_h
 
     # attendance records (marked later in the day / for past days)
     att = {}
+    dup_att = set()
     if _readable("Attendance"):
         a_meta = frappe.get_meta("Attendance")
         a_fields = ["name", "employee", "status"] + _existing_fields(a_meta, ["late_entry", "early_exit", "leave_type"])
         for a in frappe.get_list("Attendance", filters={"employee": ["in", ids], "attendance_date": day, "docstatus": 1},
                                  fields=a_fields, limit_page_length=MAX_SCAN):
+            # two attendance records on one day (e.g. Present for one shift, Absent for another): the employee
+            # did come, so a Present / Half Day / WFH / On Leave record wins over Absent
+            if a.employee in att:
+                dup_att.add(a.employee)
+                if a.status == "Absent":
+                    continue
             att[a.employee] = a
 
     on_leave = {e for e, a in att.items() if a.status == "On Leave"}
@@ -1323,6 +1334,8 @@ def attendance_summary(date=None, department=None, branch=None, show=None, min_h
 
     result.update({"present": len(present), "absent": len(absent), "on_leave": len(on_leave), "late": len(late & present),
                    "marked_absent_with_punch": len(marked_absent)})
+    if dup_att:
+        result["two_attendance_records_same_day"] = len(dup_att & everyone)
     if show and cstr(show).strip().lower() == "absent_with_punch":
         result["absent_with_punch_counts"] = {
             "check_in_and_check_out": len(in_and_out),
