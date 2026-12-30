@@ -44,6 +44,13 @@ WORDS = [
               "bonus year July - June)"),
     ("medical", "Employee fields custom_medical_allow (eligible), custom_medical_amount (total), "
                 "custom_consumed_medical_amount (used), custom_remaining_medical_amount (remaining)"),
+    ("salary", "an employee's CURRENT salary (highest / lowest / who earns what, no month given) = the newest "
+               "submitted Salary Structure Assignment per employee (field base; filter department / employee, "
+               "docstatus 1, order_by from_date desc, keep only the newest row of each employee). A month's PAID "
+               "salary = Salary Slip gross_pay / net_pay filtered by start_date (never posting_date), docstatus != 2; "
+               "say 'draft' when the slips are not submitted yet. Never say 'no salary record' without checking both"),
+    ("tankhwah", "salary: see the word 'salary'"),
+    ("tankhah", "salary: see the word 'salary'"),
     ("company benefits", "the Company Benefits tab of the Employee form: gratuity, leave encashment, bonus, medical"),
 ]
 
