@@ -476,6 +476,9 @@ ATT_Q = re.compile(r"\b(attendance|attendence|atendance|hazri|haazri|hazir|haazi
                    re.I)
 ATT_TOOLS = ("attendance_summary", "overview", "missing_checkout", "plan_mark_attendance",
              "plan_remove_duplicate_attendance")
+# "punched (check-in / check-out) but marked Absent": a fixed list from attendance_summary
+ABSENT_PUNCH_Q = re.compile(r"(?=.*\b(absent|ghair[ -]?hazir)\b)(?=.*(check[ -]?in|check[ -]?out|checkin|checkout|punch|"
+                            r"\bin\b.{0,12}\bout\b|in/out|machine))", re.I | re.S)
 WEB_Q = re.compile(r"\b(president|prime minister|wazir[ -]?e[ -]?azam|governor|chief minister|ceo of|capital of|"
                    r"population|who is|kon hai|kaun hai|kaun tha|kon tha)\b", re.I)
 WHAT_IF = re.compile(r"\b(agar|agr|what if|whatif|if we|suppose|farz)\b", re.I)
@@ -625,6 +628,12 @@ def _answer(question, history, calls, rid=None, page_rule=""):
     if att_question:
         groups.add("attendance")
         groups.discard("sql")   # run_sql on Attendance gives wrong counts for a day's attendance
+    absent_punch = att_question and bool(ABSENT_PUNCH_Q.search(question))
+    if absent_punch:
+        extra += ("\nTHIS QUESTION asks for employees whose attendance is Absent although they punched: call "
+                  "attendance_summary with the date asked and show = \"absent_with_punch\", then list "
+                  "absent_with_punch_list (employee, name, check_in, check_out, note) and say the total "
+                  "(marked_absent_with_punch). Never use the Attendance in_time / out_time fields for this.\n")
     system = _system_prompt(groups) + page_rule + extra
     schemas = [] if chat_only else \
         tools.get_schemas(CORE_TOOLS + [t for g in groups for t in GROUP_TOOLS.get(g, [])])
@@ -635,6 +644,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
     asked_calc = False
     asked_web = False
     asked_att = False
+    asked_abs_punch = False
     nudged = False
     seen = {}
     try:
@@ -664,6 +674,19 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                         "CHECK before I see it: work out the scenario numbers with the calculate tool (current "
                         "values from the tool results as variables), then give the final answer with the table "
                         "| Item | Current | Scenario | Difference (%) |, in the same language as my question.")})
+                    continue
+                # "punched but Absent" must come from attendance_summary(show = absent_with_punch)
+                if absent_punch and not asked_abs_punch and not any(
+                        c.get("tool") == "attendance_summary" and (c.get("args") or {}).get("show") == "absent_with_punch"
+                        for c in calls) and time.time() - started < MAX_SECONDS - 15:
+                    asked_abs_punch = True
+                    calls.append({"tool": "absent_punch_check", "args": {}, "error": ""})
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({"role": "user", "content": (
+                        "CHECK before I see it: call attendance_summary with the date I asked about and show = "
+                        "\"absent_with_punch\" (attendance Absent although the machine has punches; the night "
+                        "shift check-out is the next morning), then answer from absent_with_punch_list as a "
+                        "markdown table with the total, in the same language as my question.")})
                     continue
                 # attendance counts must come from attendance_summary (punches + attendance + leave)
                 if att_question and not asked_att and not any(t in used for t in ATT_TOOLS) and \
