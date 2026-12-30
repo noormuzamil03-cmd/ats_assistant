@@ -30,6 +30,21 @@ WORDS = [
     ("mechanical", "the Mechanical departments: Mechanical-1, Mechanical-2, Mechanical-3, Mechanical-4"),
     ("calender", "the Calender departments Calender-1 to Calender-9"),
     ("wet", "the WET departments: WET-1, WET-2, WET-3"),
+    # Company Benefits tab of the Employee form (ATS keeps these on the Employee, not in Gratuity /
+    # Leave Encashment documents): open the employee with get_document('Employee', id)
+    ("gratuity", "Employee fields (Company Benefits tab): custom_gratuity_allow (eligible), custom_total_gratuity "
+                 "(total; if empty use total_gratuity), custom_consumed_gratuity_amount (already paid); remaining "
+                 "gratuity = total - consumed. Never say 'no gratuity record': read the Employee"),
+    ("encashment", "Employee fields (Company Benefits tab): custom_encashment_amount (Leave Encashment Amount), "
+                   "custom_remaining_amount (Encashment Remaining), encashment_date; the year's documents are in "
+                   "Leave Encashment"),
+    ("leave encashment", "Employee fields custom_encashment_amount (amount), custom_remaining_amount (remaining), "
+                         "encashment_date; documents in Leave Encashment"),
+    ("bonus", "Employee fields custom_employee_bonus (bonus amount) and custom_bonus_months (completed months in the "
+              "bonus year July - June)"),
+    ("medical", "Employee fields custom_medical_allow (eligible), custom_medical_amount (total), "
+                "custom_consumed_medical_amount (used), custom_remaining_medical_amount (remaining)"),
+    ("company benefits", "the Company Benefits tab of the Employee form: gratuity, leave encashment, bonus, medical"),
 ]
 
 
