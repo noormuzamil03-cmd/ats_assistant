@@ -51,6 +51,11 @@ WORDS = [
                "say 'draft' when the slips are not submitted yet. Never say 'no salary record' without checking both"),
     ("tankhwah", "salary: see the word 'salary'"),
     ("tankhah", "salary: see the word 'salary'"),
+    ("policy", "HR policies of ATS are in THREE DocTypes: 'AI Attendance Policy' (attendance / late / shift rules), "
+               "'AI Payroll Policy' (salary / overtime / deduction rules) and 'Leave Policy' (leave allocation); list "
+               "all three (query_records, describe_doctype for the field names)"),
+    ("policies", "HR policies: the DocTypes 'AI Attendance Policy', 'AI Payroll Policy' and 'Leave Policy' (list all "
+                 "three)"),
     ("company benefits", "the Company Benefits tab of the Employee form: gratuity, leave encashment, bonus, medical"),
 ]
 
