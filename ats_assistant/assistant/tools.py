@@ -1260,10 +1260,6 @@ def attendance_summary(date=None, department=None, branch=None, show=None, min_h
                                  filters={"employee": ["in", ids], "time": ["between", window]},
                                  fields=c_fields, order_by="time asc", limit_page_length=MAX_SCAN):
             belongs = getdate(c.get("shift_start")) if c.get("shift_start") else getdate(c.time)
-            # a punch more than 16 hours after its shift start cannot belong to that shift (wrong shift on the
-            # punch): count it on its own date
-            if c.get("shift_start") and (get_datetime(c.time) - get_datetime(c.shift_start)).total_seconds() > 16 * 3600:
-                belongs = getdate(c.time)
             if belongs != day:
                 continue
             if c.get("shift") and c.employee not in punch_shift:
