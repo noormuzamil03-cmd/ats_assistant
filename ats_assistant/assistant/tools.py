@@ -1277,7 +1277,7 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
     att = {}
     if _readable("Attendance"):
         a_meta = frappe.get_meta("Attendance")
-        a_fields = ["employee", "status"] + _existing_fields(a_meta, ["late_entry", "early_exit", "leave_type"])
+        a_fields = ["name", "employee", "status"] + _existing_fields(a_meta, ["late_entry", "early_exit", "leave_type"])
         for a in frappe.get_list("Attendance", filters={"employee": ["in", ids], "attendance_date": day, "docstatus": 1},
                                  fields=a_fields, limit_page_length=MAX_SCAN):
             att[a.employee] = a
@@ -1292,6 +1292,8 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
     present = (set(punches) | {e for e, a in att.items() if a.status in ("Present", "Half Day", "Work From Home")}) & everyone
     on_leave = (on_leave & everyone) - present
     absent = set(ids) - present - on_leave
+    # attendance says Absent although the machine has punches for this day's shift (check these records)
+    marked_absent = {e for e, a in att.items() if a.status == "Absent"} & set(punches) & everyone
 
     # late: attendance flag, otherwise first punch after shift start + grace
     late = {e for e, a in att.items() if cint(a.get("late_entry"))} & present
@@ -1310,7 +1312,8 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
         if limit is not None and t.hour * 3600 + t.minute * 60 + t.second > limit:
             late.add(e)
 
-    result.update({"present": len(present), "absent": len(absent), "on_leave": len(on_leave), "late": len(late & present)})
+    result.update({"present": len(present), "absent": len(absent), "on_leave": len(on_leave), "late": len(late & present),
+                   "marked_absent_with_punch": len(marked_absent)})
     if not resolved.get("department") or len(resolved["department"]) > 1:
         by_dept = {}
         for e, emp in emps.items():
@@ -1322,21 +1325,35 @@ def attendance_summary(date=None, department=None, branch=None, show=None):
         offer(f"Attendance by department - {day}",
               [{"Department": k, "Present": v["present"], "Absent": v["absent"], "On Leave": v["on_leave"]}
                for k, v in result["by_department"].items()])
-    groups = {"present": present, "absent": absent, "late": late & present, "on_leave": on_leave}
+    groups = {"present": present, "absent": absent, "late": late & present, "on_leave": on_leave,
+              "absent_with_punch": marked_absent}
     show = cstr(show).strip().lower()
     if show in groups:
         rows = []
         for e in sorted(groups[show], key=lambda x: cstr(emps[x].get("employee_name"))):
             p = punches.get(e) or {}
-            rows.append({"employee": e, "name": emps[e].get("employee_name"), "department": emps[e].get("department"),
-                         "check_in": _hhmm(p.get("first_in")), "check_out": _hhmm(p.get("last_out"))})
+            row = {"employee": e, "name": emps[e].get("employee_name"), "department": emps[e].get("department"),
+                   "check_in": _hhmm(p.get("first_in")), "check_out": _hhmm(p.get("last_out"))}
+            if show == "absent_with_punch":
+                row["attendance"] = att[e].get("name")
+                gap = None
+                if p.get("first_in") and p.get("last_out"):
+                    gap = int((get_datetime(p["last_out"]) - get_datetime(p["first_in"])).total_seconds() // 60)
+                row["minutes_in_to_out"] = gap
+                row["note"] = ("no check-out" if not p.get("last_out") else "no check-in" if not p.get("first_in")
+                               else "in and out within 15 min (double punch?)" if gap is not None and gap < 15
+                               else "check-in and check-out")
+            rows.append(row)
         result[show + "_list"] = rows[:MAX_ROWS]
         offer(f"{show.replace('_', ' ').title()} - {day}", rows)
         if len(rows) > MAX_ROWS:
             result["note"] = f"showing {MAX_ROWS} of {len(rows)}"
     result["counting_rule"] = ("present = machine check-in for this day's shift (night shift punches count for the "
                                "day the shift started) or attendance Present / Half Day / Work From Home; "
-                               "on_leave = approved leave; absent = the rest of the active employees")
+                               "on_leave = approved leave; absent = the rest of the active employees; "
+                               "marked_absent_with_punch = attendance is Absent but the machine has punches for this "
+                               "day's shift (the night shift check-out is the next morning); list them with "
+                               "show = absent_with_punch, never with Attendance in_time / out_time")
     return _jsonable(result)
 
 
@@ -2118,13 +2135,15 @@ SCHEMAS = [
     {"name": "attendance_summary",
      "description": "ONE day's attendance: how many / who are present, absent, late or on leave, with department-wise "
                     "counts (good for charts). Use it for every 'aaj kitne present / kaun late aya / kaun absent hai / "
-                    "department-wise attendance' question, today or any date.",
+                    "department-wise attendance' question, today or any date, and for 'punch kiya phir bhi absent "
+                    "lagi' (show = absent_with_punch).",
      "parameters": {"type": "object", "properties": {
          "date": {"type": "string", "description": "YYYY-MM-DD, default today"},
          "department": {"type": "string"},
          "branch": {"type": "string"},
-         "show": {"type": "string", "enum": ["present", "absent", "late", "on_leave"],
-                  "description": "also return the list of these employees"}}}},
+         "show": {"type": "string", "enum": ["present", "absent", "late", "on_leave", "absent_with_punch"],
+                  "description": "also return the list of these employees; absent_with_punch = attendance marked "
+                                 "Absent although they punched (check-in / check-out) for that day's shift"}}}},
     {"name": "leave_balance",
      "description": "Remaining leave balance of one employee (by ID or name), for all leave types or one.",
      "parameters": {"type": "object", "properties": {
