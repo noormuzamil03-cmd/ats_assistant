@@ -742,6 +742,17 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                     seen[key] += 1
                     output = json.dumps({"note": "You already called this tool with the same arguments and the "
                                          "result is above. Do not call it again: answer now from that result."})
+                elif absent_punch and tc["name"] in ("query_records", "aggregate", "search_records") and \
+                        cstr((tc["args"] or {}).get("doctype")) in ("Attendance", "Employee Checkin"):
+                    # the Attendance in_time / out_time fields give a wrong list for this question
+                    done = any(c.get("tool") == "attendance_summary" and not c.get("error")
+                               and (c.get("args") or {}).get("show") == "absent_with_punch" for c in calls)
+                    output = json.dumps({"note": (
+                        "Not needed: the answer is the absent_with_punch_list from attendance_summary above "
+                        "(FINAL). Answer now from that list, as a markdown table with check_in, check_out and note."
+                        if done else
+                        "Do not read Attendance / Employee Checkin for this question: call attendance_summary with "
+                        "the date and show = \"absent_with_punch\" instead.")})
                 else:
                     seen[key] = 1
                     output = tools.run_tool(tc["name"], tc["args"])
