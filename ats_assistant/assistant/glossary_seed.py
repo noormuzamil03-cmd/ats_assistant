@@ -36,10 +36,12 @@ WORDS = [
                  "(total; if empty use total_gratuity), custom_consumed_gratuity_amount (already paid); remaining "
                  "gratuity = total - consumed. Never say 'no gratuity record': read the Employee"),
     ("encashment", "Employee fields (Company Benefits tab): custom_encashment_amount (Leave Encashment Amount), "
-                   "custom_remaining_amount (Encashment Remaining), encashment_date; the year's documents are in "
-                   "Leave Encashment"),
-    ("leave encashment", "Employee fields custom_encashment_amount (amount), custom_remaining_amount (remaining), "
-                         "encashment_date; documents in Leave Encashment"),
+                   "custom_remaining_amount (Encashment Remaining); days / date are in the Leave Encashment "
+                   "documents (encashment_days, encashment_date). At ATS these documents are mostly DRAFT: use "
+                   "docstatus != 2 (never docstatus = 1) and say Draft / Submitted in the answer"),
+    ("leave encashment", "amount on the Employee (custom_encashment_amount, custom_remaining_amount); days in the "
+                         "Leave Encashment documents (encashment_days), mostly DRAFT at ATS: filter docstatus != 2, "
+                         "never docstatus = 1, and say Draft / Submitted"),
     ("bonus", "Employee fields custom_employee_bonus (bonus amount) and custom_bonus_months (completed months in the "
               "bonus year July - June)"),
     ("medical", "Employee fields custom_medical_allow (eligible), custom_medical_amount (total), "
@@ -64,13 +66,18 @@ def run():
     if not frappe.db.exists("DocType", "ATS AI Glossary"):
         print("ATS AI Glossary is not installed yet: run bench migrate first.")
         return
-    added = 0
+    added = updated = 0
     for term, meaning in WORDS:
-        if frappe.db.exists("ATS AI Glossary", {"term": term}):
+        row = frappe.db.get_value("ATS AI Glossary", {"term": term}, ["name", "meaning", "modified_by"], as_dict=True)
+        if row:
+            # refresh a word this seed wrote earlier; a word someone edited by hand is kept as it is
+            if row.meaning != meaning and row.modified_by == "Administrator":
+                frappe.db.set_value("ATS AI Glossary", row.name, "meaning", meaning)
+                updated += 1
             continue
         frappe.get_doc({"doctype": "ATS AI Glossary", "term": term, "meaning": meaning, "enabled": 1}).insert(
             ignore_permissions=True)
         added += 1
     frappe.db.commit()
     frappe.cache().delete_value("ats_ai_glossary")
-    print(f"Glossary: {added} new words added ({len(WORDS) - added} were already there).")
+    print(f"Glossary: {added} new words added, {updated} updated ({len(WORDS) - added} were already there).")
