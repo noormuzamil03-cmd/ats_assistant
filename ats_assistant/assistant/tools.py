@@ -1406,6 +1406,25 @@ def leave_balance(employee, leave_type=None, date=None):
                                   limit_page_length=50)
     if leave_type:
         allocations = [a for a in allocations if cstr(leave_type).lower() in cstr(a.leave_type).lower()]
+    latest_note = ""
+    if not allocations and not date:
+        # nothing running today (e.g. 1 January, before the new year's allocation is made): show the latest
+        # allocation of each leave type, with its balance on its last day, instead of "no allocation"
+        older = frappe.get_list("Leave Allocation",
+                                filters={"employee": emp, "docstatus": 1, "to_date": ["<", day]},
+                                fields=["leave_type", "total_leaves_allocated", "from_date", "to_date"],
+                                order_by="to_date desc", limit_page_length=50)
+        seen_types = set()
+        for a in older:
+            if a.leave_type in seen_types:
+                continue
+            if leave_type and cstr(leave_type).lower() not in cstr(a.leave_type).lower():
+                continue
+            seen_types.add(a.leave_type)
+            allocations.append(a)
+        if allocations:
+            latest_note = (f"No allocation is running on {day} (the new period's allocation is not made yet). "
+                           "These are the LATEST allocations, with the balance on their last day: say so.")
     try:
         from hrms.hr.doctype.leave_application.leave_application import get_leave_balance_on
     except Exception:
@@ -1413,9 +1432,10 @@ def leave_balance(employee, leave_type=None, date=None):
     out = []
     for a in allocations:
         balance = None
+        on_day = day if getdate(a.to_date) >= day else getdate(a.to_date)
         if get_leave_balance_on:
             try:
-                balance = get_leave_balance_on(emp, a.leave_type, day)
+                balance = get_leave_balance_on(emp, a.leave_type, on_day)
             except Exception:
                 balance = None
         if balance is None and frappe.db.exists("DocType", "Leave Ledger Entry"):
@@ -1427,7 +1447,7 @@ def leave_balance(employee, leave_type=None, date=None):
                     "balance": flt(balance), "period": f"{a.from_date} to {a.to_date}"})
     return _jsonable({"employee": emp, "employee_name": frappe.db.get_value("Employee", emp, "employee_name"),
                       "date": str(day), "leaves": out,
-                      "note": "" if out else "No leave allocation found for this date."})
+                      "note": latest_note if out else "No leave allocation found for this employee."})
 
 
 def missing_checkout(date=None, from_date=None, to_date=None, department=None, branch=None, employee=None):
