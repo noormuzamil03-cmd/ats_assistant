@@ -53,6 +53,10 @@ WORDS = [
                "say 'draft' when the slips are not submitted yet. Never say 'no salary record' without checking both"),
     ("tankhwah", "salary: see the word 'salary'"),
     ("tankhah", "salary: see the word 'salary'"),
+    ("allocated", "leave allocation of an employee: call leave_balance(employee); it gives allocated, taken "
+                  "(approved leave applications), encashed (Leave Encashment, Draft too) and "
+                  "left_after_taken_and_encashed - use these for 'where did the leaves go'"),
+    ("allocate", "leave allocation: call leave_balance(employee) (allocated, taken, encashed, left)"),
     ("policy", "HR policies of ATS are in THREE DocTypes: 'AI Attendance Policy' (attendance / late / shift rules), "
                "'AI Payroll Policy' (salary / overtime / deduction rules) and 'Leave Policy' (leave allocation); list "
                "all three (query_records, describe_doctype for the field names)"),

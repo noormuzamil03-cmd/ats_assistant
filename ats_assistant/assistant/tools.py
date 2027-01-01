@@ -1443,8 +1443,36 @@ def leave_balance(employee, leave_type=None, date=None):
                 """select sum(leaves) from `tabLeave Ledger Entry` where employee=%s and leave_type=%s
                    and docstatus=1 and is_expired=0 and from_date<=%s and to_date>=%s""",
                 (emp, a.leave_type, a.to_date, a.from_date))[0][0]
-        out.append({"leave_type": a.leave_type, "allocated": flt(a.total_leaves_allocated),
-                    "balance": flt(balance), "period": f"{a.from_date} to {a.to_date}"})
+        row = {"leave_type": a.leave_type, "allocated": flt(a.total_leaves_allocated),
+               "balance": flt(balance), "period": f"{a.from_date} to {a.to_date}"}
+        # where the allocated leaves went: taken (approved Leave Applications) + encashed (Leave Encashment,
+        # Draft or Submitted) + left = allocated
+        if _readable("Leave Application"):
+            taken = frappe.get_list("Leave Application",
+                                    filters={"employee": emp, "leave_type": a.leave_type, "docstatus": 1,
+                                             "status": "Approved", "from_date": ["<=", a.to_date],
+                                             "to_date": [">=", a.from_date]},
+                                    fields=["name", "from_date", "to_date", "total_leave_days"], limit_page_length=100)
+            row["taken"] = flt(sum(flt(x.total_leave_days) for x in taken))
+            row["taken_list"] = [{"name": x.name, "from": str(x.from_date), "to": str(x.to_date),
+                                  "days": flt(x.total_leave_days)} for x in taken]
+        if _readable("Leave Encashment"):
+            e_meta = frappe.get_meta("Leave Encashment")
+            days_f = next((f for f in ("encashment_days", "encashable_days", "actual_encashable_days")
+                           if e_meta.has_field(f)), None)
+            if days_f:
+                enc = frappe.get_list("Leave Encashment",
+                                      filters={"employee": emp, "leave_type": a.leave_type, "docstatus": ["!=", 2],
+                                               "encashment_date": ["between", [a.from_date, a.to_date]]},
+                                      fields=["name", "docstatus", f"{days_f} as days"], limit_page_length=20)
+                row["encashed"] = flt(sum(flt(x.days) for x in enc))
+                row["encashment_list"] = [{"name": x.name, "days": flt(x.days),
+                                           "status": "Draft" if x.docstatus == 0 else "Submitted"} for x in enc]
+        if "taken" in row or "encashed" in row:
+            row["left_after_taken_and_encashed"] = flt(row["allocated"] - row.get("taken", 0) - row.get("encashed", 0))
+            row["how_to_read"] = ("allocated = taken (approved leave applications) + encashed (leave encashment, "
+                                  "Draft counts too) + left_after_taken_and_encashed; use these, not a guess")
+        out.append(row)
     return _jsonable({"employee": emp, "employee_name": frappe.db.get_value("Employee", emp, "employee_name"),
                       "date": str(day), "leaves": out,
                       "note": latest_note if out else "No leave allocation found for this employee."})
