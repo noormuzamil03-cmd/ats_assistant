@@ -479,6 +479,9 @@ ATT_TOOLS = ("attendance_summary", "overview", "missing_checkout", "plan_mark_at
 # "punched (check-in / check-out) but marked Absent": a fixed list from attendance_summary
 ABSENT_PUNCH_Q = re.compile(r"(?=.*\b(absent|ghair[ -]?hazir)\b)(?=.*(check[ -]?in|check[ -]?out|checkin|checkout|punch|"
                             r"\bin\b.{0,12}\bout\b|in/out|machine))", re.I | re.S)
+# "11 allocated, 10 encashed, where did 1 go" / leave balance of one employee: always leave_balance
+LEAVE_FLOW_Q = re.compile(r"(?=.*\b(allocat\w*|leaves?|chhutti\w*|chutti\w*)\b)(?=.*(kahan|kahn|kidhar|where|gayi|gyi|"
+                          r"bach\w*|baqi|baki|remaining|balance|encash\w*|used|istemal|consume))", re.I | re.S)
 WEB_Q = re.compile(r"\b(president|prime minister|wazir[ -]?e[ -]?azam|governor|chief minister|ceo of|capital of|"
                    r"population|who is|kon hai|kaun hai|kaun tha|kon tha)\b", re.I)
 WHAT_IF = re.compile(r"\b(agar|agr|what if|whatif|if we|suppose|farz)\b", re.I)
@@ -629,6 +632,14 @@ def _answer(question, history, calls, rid=None, page_rule=""):
         groups.add("attendance")
         groups.discard("sql")   # run_sql on Attendance gives wrong counts for a day's attendance
     absent_punch = att_question and bool(ABSENT_PUNCH_Q.search(question))
+    # only for ONE employee: an employee id in the question, or an employee / leave document open on the page
+    leave_flow = bool(LEAVE_FLOW_Q.search(question)) and not absent_punch and bool(
+        re.search(r"\b\d{3,6}\b", question) or "Its employee ID is" in cstr(page_rule))
+    if leave_flow:
+        groups.add("leave")
+        extra += ("\nTHIS QUESTION is about one employee's leaves: call leave_balance(employee) and answer from its "
+                  "allocated, taken (with taken_list dates), encashed (with status) and left_after_taken_and_encashed. "
+                  "Do not guess 'unused' or 'expired'.\n")
     if absent_punch:
         extra += ("\nTHIS QUESTION asks for employees whose attendance is Absent although they punched: call "
                   "attendance_summary with the date asked and show = \"absent_with_punch\", then list "
@@ -645,6 +656,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
     asked_web = False
     asked_att = False
     asked_abs_punch = False
+    asked_leave = False
     nudged = False
     seen = {}
     try:
@@ -674,6 +686,17 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                         "CHECK before I see it: work out the scenario numbers with the calculate tool (current "
                         "values from the tool results as variables), then give the final answer with the table "
                         "| Item | Current | Scenario | Difference (%) |, in the same language as my question.")})
+                    continue
+                # a leave question about an employee must come from leave_balance (taken + encashed + left)
+                if leave_flow and not asked_leave and "leave_balance" not in used and \
+                        time.time() - started < MAX_SECONDS - 15:
+                    asked_leave = True
+                    calls.append({"tool": "leave_check", "args": {}, "error": ""})
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({"role": "user", "content": (
+                        "CHECK before I see it: call leave_balance for the employee I asked about and answer from "
+                        "allocated, taken (dates), encashed (Draft / Submitted) and left_after_taken_and_encashed, "
+                        "in the same language as my question.")})
                     continue
                 # "punched but Absent" must come from attendance_summary(show = absent_with_punch)
                 if absent_punch and not asked_abs_punch and not any(
