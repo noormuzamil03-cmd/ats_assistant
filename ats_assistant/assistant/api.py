@@ -514,6 +514,28 @@ def _words(text):
     return re.findall(r"[A-Za-z']+", prose.lower())
 
 
+def _no_internals(question, text):
+    """The assistant's own function names (query_records, aggregate ...) never reach the user: an answer that lists
+    them (e.g. 'which tools are in the system') is replaced with what the assistant can do, in plain words."""
+    names = [n for n in tools.FUNCTIONS if len(n) > 6 and "_" in n]
+    hits = sum(1 for n in names if n in cstr(text))
+    if hits < 2:
+        return text
+    said = cstr(getattr(frappe.local, "ats_ai_user_text", None) or "") + " " + cstr(question)
+    if text_lang(said) != "en":
+        return ("Aap \"tools\" se kya poochh rahe hain?\n\n"
+                "- **Company ke tools / saamaan** (Items, Assets, machines): naam ya group batayein, main ERP se "
+                "gin kar bata dunga.\n"
+                "- **Main kya kar sakta hun:** attendance aur late, leaves aur encashment, salary, gratuity, work "
+                "orders aur work permits, vehicle repairs, reports chalana, Excel nikalna, aur reminders ya daily "
+                "email set karna.")
+    return ("What do you mean by \"tools\"?\n\n"
+            "- **The company's tools / equipment** (Items, Assets, machines): tell me the name or group and I will "
+            "count them from the ERP.\n"
+            "- **What I can do:** attendance and late arrivals, leaves and encashment, salary, gratuity, work orders "
+            "and work permits, vehicle repairs, running reports, Excel exports, and reminders or daily emails.")
+
+
 def text_lang(text):
     """'urdu' (Urdu script) / 'roman' (Roman Urdu) / 'en' (English) / 'hindi' (Devanagari)."""
     raw = cstr(text)
@@ -755,7 +777,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                         continue
                 text = _with_table(question, _plain(_same_script(question, text)),
                                    pick_datasets(text, getattr(frappe.local, "ats_ai_datasets", None) or []))
-                return {"answer": text, "tools": used, "provider": provider}
+                return {"answer": _no_internals(question, text), "tools": used, "provider": provider}
             messages.append({"role": "assistant", "content": reply["text"], "tool_calls": reply["tool_calls"]})
             for tc in reply["tool_calls"]:
                 used.append(tc["name"])
@@ -787,7 +809,8 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "name": tc["name"], "content": output})
         final = _final_answer(system, question, messages)
         if final:
-            return {"answer": _plain(_same_script(question, final)), "tools": used, "provider": provider}
+            return {"answer": _no_internals(question, _plain(_same_script(question, final))), "tools": used,
+                    "provider": provider}
         return {"answer": "This took too many steps. Please ask the question in a simpler way.",
                 "tools": used, "provider": provider, "error_text": "Too many steps"}
     except llm.LLMError as e:
