@@ -29,6 +29,9 @@ WORDS = [
                        "Repaired = docstatus 1 and repair_date set (workshop, total_cost). Give both numbers for "
                        "'pending'"),
     ("gaari", "vehicle: see 'vehicle repair' (DocType Vehicle Repair Request)"),
+    ("ceo", "designation 'Chief Executive Officer' (Employee.designation). If no Active employee has it, say so "
+            "and name the most senior Active employee instead (designation General Manager / Director), e.g. "
+            "'ERP mein koi active CEO nahi; sab se senior: <name> (General Manager)'"),
     ("completion", "Work Order Completion (workflow_state: Pending Approval / Rework Required / Approved)"),
     ("VRR", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
     ("gaari repair", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
