@@ -538,16 +538,23 @@ def list_doctypes(search=""):
     seen = {r.name for r in rows}
     rows += [r for r in frappe.get_all("DocType", filters=[["module", "like", f"%{search}%"]],
                                        fields=fields, limit_page_length=60) if r.name not in seen]
-    out = []
+    out, child = [], []
     for r in rows:
         if _blocked(r.name):
             continue
-        if r.istable or frappe.has_permission(r.name, "read"):
-            out.append({"doctype": r.name, "module": r.module,
-                        "child_table": bool(r.istable), "single": bool(r.issingle)})
+        if r.istable:
+            # rows inside another document (e.g. "Attendance Tool Item"): not a page / tool / list of their own
+            child.append(r.name)
+        elif frappe.has_permission(r.name, "read"):
+            out.append({"doctype": r.name, "module": r.module, "single": bool(r.issingle)})
         if len(out) >= 30:
             break
-    return {"doctypes": out}
+    result = {"doctypes": out, "count": len(out)}
+    if child:
+        result["child_tables"] = child[:20]
+        result["note"] = ("child_tables are only rows inside other documents: never count or list them as "
+                          "doctypes, tools or pages")
+    return result
 
 
 def describe_doctype(doctype):
