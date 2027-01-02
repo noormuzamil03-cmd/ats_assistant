@@ -24,6 +24,11 @@ WORDS = [
                      "Rework Required, Completed"),
     ("requester", "the requesting department of a Work Order Slip; 'requester confirmation' = Work Order Slip "
                   "status 'Pending Confirmation'"),
+    ("vehicle repair", "DocType 'Vehicle Repair Request' (company / personal vehicles). Pending = not repaired yet: "
+                       "Draft (docstatus 0, not submitted) + Awaiting repair (docstatus 1 and repair_date not set); "
+                       "Repaired = docstatus 1 and repair_date set (workshop, total_cost). Give both numbers for "
+                       "'pending'"),
+    ("gaari", "vehicle: see 'vehicle repair' (DocType Vehicle Repair Request)"),
     ("completion", "Work Order Completion (workflow_state: Pending Approval / Rework Required / Approved)"),
     ("VRR", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
     ("gaari repair", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
