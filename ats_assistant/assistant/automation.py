@@ -138,6 +138,10 @@ def run_due():
     if not frappe.db.exists("DocType", DOCTYPE):
         return
     now = now_datetime()
+    try:
+        retry_emails(now)
+    except Exception:
+        frappe.log_error(title="ATS Assistant email retry", message=frappe.get_traceback())
     for name in frappe.get_all(DOCTYPE, filters={"enabled": 1, "next_run": ["<=", now]},
                                pluck="name", order_by="next_run asc", limit_page_length=50):
         doc = frappe.get_doc(DOCTYPE, name)
@@ -396,14 +400,114 @@ def _send_email(doc, user, subject, text, files=None):
         qname = getattr(queued, "name", None) if queued else None
         status = frappe.db.get_value("Email Queue", qname, ["status", "error"], as_dict=True) if qname else None
         if status and status.status in ("Error", "Expired"):
-            return False, f"Email to {', '.join(to)} failed: {cstr(status.error).strip().splitlines()[-1][:150] if status.error else status.status}"
+            why = cstr(status.error).strip().splitlines()[-1][:150] if status.error else status.status
+            _queue_retry(doc, user, to, subject, text, note, files, why)
+            return False, (f"Email to {', '.join(to)} failed: {why}. It will be tried again automatically "
+                           f"every {RETRY_HOURS} hours (for {RETRY_HOURS * RETRY_TIMES} hours).")
         if status and status.status != "Sent":
             return True, f"Email to {', '.join(to)} is in the mail queue (it arrives in 1-2 minutes)"
         extra = (" with " + ", ".join(f"{f['rows']}-row Excel" for f in files)) if files else ""
         return True, "Email sent to " + ", ".join(to) + extra
     except Exception as e:
         frappe.log_error(title="ATS Assistant automation email", message=frappe.get_traceback())
-        return False, f"Email to {', '.join(to)} failed: {cstr(e)[:150]}"
+        _queue_retry(doc, user, to, subject, text, note if "note" in locals() else "", files, cstr(e)[:150])
+        return False, (f"Email to {', '.join(to)} failed: {cstr(e)[:150]}. It will be tried again automatically "
+                       f"every {RETRY_HOURS} hours (for {RETRY_HOURS * RETRY_TIMES} hours).")
+
+
+# ---------------------------------------------------------------- email retry
+# A failed email (daily send limit of the mailbox, mail server down ...) is kept in the cache and sent again
+# every RETRY_HOURS hours, RETRY_TIMES times at most. The user is told in the chat when it finally goes out.
+
+RETRY_KEY = "ats_ai_email_retry"
+RETRY_HOURS = 4
+RETRY_TIMES = 6
+
+
+def _queue_retry(doc, user, to, subject, text, note, files, why):
+    items = frappe.cache().get_value(RETRY_KEY) or []
+    items.append({
+        "id": frappe.generate_hash(length=10), "automation": doc.name, "title": cstr(doc.title), "kind": doc.kind,
+        "user": user, "to": list(to), "subject": subject[:140], "html": email_html(doc, text, note),
+        "files": [{"fname": f["fname"], "fcontent": f["fcontent"]} for f in (files or [])],
+        "tries": 0, "due": cstr(now_datetime() + timedelta(hours=RETRY_HOURS)), "why": why,
+    })
+    frappe.cache().set_value(RETRY_KEY, items[-50:], expires_in_sec=(RETRY_HOURS * RETRY_TIMES + 6) * 3600)
+
+
+def _tell(user, title, text, automation=None):
+    log = frappe.get_doc({
+        "doctype": "Notification Log", "subject": title[:140], "for_user": user, "type": "Alert",
+        "document_type": DOCTYPE if automation and frappe.db.exists(DOCTYPE, automation) else None,
+        "document_name": automation if automation and frappe.db.exists(DOCTYPE, automation) else None,
+        "from_user": "Administrator", "email_content": text,
+    })
+    log.insert(ignore_permissions=True)
+    frappe.publish_realtime("ats_ai_delivery", {"id": log.name, "title": title, "kind": "Question", "answer": text,
+                                                 "error": 0, "datasets": []}, user=user, after_commit=True)
+
+
+def retry_emails(now=None):
+    """Called every minute from run_due: send the failed emails whose retry time has come."""
+    items = frappe.cache().get_value(RETRY_KEY) or []
+    if not items or not any(get_datetime(it["due"]) <= (now or now_datetime()) for it in items):
+        return
+    cache = frappe.cache()
+    try:  # one runner at a time, so an email is never sent twice
+        if not cache.set(cache.make_key(RETRY_KEY + "_lock"), 1, ex=600, nx=True):
+            return
+    except Exception:
+        pass
+    try:
+        _retry(items, now or now_datetime())
+    finally:
+        try:
+            cache.delete(cache.make_key(RETRY_KEY + "_lock"))
+        except Exception:
+            pass
+
+
+def _retry(items, now):
+    items = frappe.cache().get_value(RETRY_KEY) or items
+    keep, changed = [], False
+    for it in items:
+        if get_datetime(it["due"]) > now:
+            keep.append(it)
+            continue
+        changed = True
+        it["tries"] = cint(it.get("tries")) + 1
+        ok, why = False, ""
+        try:
+            if email_ready():
+                queued = frappe.sendmail(recipients=it["to"], subject=it["subject"], now=True, message=it["html"],
+                                         attachments=it.get("files") or [])
+                qname = getattr(queued, "name", None) if queued else None
+                st = frappe.db.get_value("Email Queue", qname, ["status", "error"], as_dict=True) if qname else None
+                ok = not (st and st.status in ("Error", "Expired"))
+                if not ok:
+                    why = cstr(st.error).strip().splitlines()[-1][:150] if st.error else st.status
+            else:
+                why = "no outgoing Email Account"
+        except Exception as e:
+            why = cstr(e)[:150]
+        to = ", ".join(it["to"])
+        if ok:
+            if frappe.db.exists(DOCTYPE, it["automation"]):
+                frappe.db.set_value(DOCTYPE, it["automation"], "last_status", "Success", update_modified=False)
+            _tell(it["user"], f"✅ Email sent: {it['title']}",
+                  f"The email of **{it['title']}** could not go earlier; it has now been sent to {to}.",
+                  it["automation"])
+        elif it["tries"] >= RETRY_TIMES:
+            _tell(it["user"], f"❌ Email not sent: {it['title']}",
+                  f"The email of **{it['title']}** to {to} could not be sent after {RETRY_TIMES} tries "
+                  f"({why}). Please run the automation again.", it["automation"])
+        else:
+            it["due"] = cstr(now + timedelta(hours=RETRY_HOURS))
+            it["why"] = why
+            keep.append(it)
+    if changed:
+        frappe.cache().set_value(RETRY_KEY, keep, expires_in_sec=(RETRY_HOURS * RETRY_TIMES + 6) * 3600)
+        frappe.db.commit()
 
 
 # ---------------------------------------------------------------- health check
