@@ -18,6 +18,12 @@ WORDS = [
     ("card no", "the employee's attendance card number = Employee field attendance_device_id"),
     ("card number", "the employee's attendance card number = Employee field attendance_device_id"),
     ("WO", "Work Order Slip (maintenance work order), never manufacturing Work Order"),
+    ("confirmation", "Work Order Slip with status = 'Pending Confirmation' (the dashboard calls it 'Awaiting "
+                     "Confirmation' / 'Requester confirms': work done, waiting for the requesting department). "
+                     "Work Order Slip status values: Not Started, In Progress, Pending Confirmation, Pending Approval, "
+                     "Rework Required, Completed"),
+    ("requester", "the requesting department of a Work Order Slip; 'requester confirmation' = Work Order Slip "
+                  "status 'Pending Confirmation'"),
     ("completion", "Work Order Completion (workflow_state: Pending Approval / Rework Required / Approved)"),
     ("VRR", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
     ("gaari repair", "Vehicle Repair Request (DocType 'Vehicle Repair Request')"),
