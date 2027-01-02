@@ -931,6 +931,50 @@ def system_info():
     }
 
 
+STANDARD_APPS = ("frappe", "erpnext", "hrms", "payments", "india_compliance", "print_designer")
+
+
+def list_tools(search=None):
+    """The tools / screens of this ERP for the user: 'Tool' DocTypes (Rename Tool, Shift Assignment Tool ...) and
+    the Pages made in the company's own apps (Attendance Checking Tool, Leave Marking Tool ...) plus any other page
+    called a tool. Child tables are not tools. Only what the user may open."""
+    word = cstr(search).strip().lower()
+    mods = {m.name: m.app_name for m in frappe.get_all("Module Def", fields=["name", "app_name"])}
+    installed = set(frappe.get_installed_apps())
+    doctypes = []
+    for d in frappe.get_all("DocType", filters={"name": ["like", "%Tool%"], "istable": 0},
+                            fields=["name", "module"], order_by="module, name"):
+        if _blocked(d.name) or not frappe.has_permission(d.name, "read"):
+            continue
+        if word and word not in d.name.lower():
+            continue
+        doctypes.append({"tool": d.name, "app": mods.get(d.module, ""), "module": d.module,
+                         "open": f"/app/{frappe.scrub(d.name).replace('_', '-')}"})
+    pages, seen = [], set()
+    for pg in frappe.get_all("Page", fields=["name", "title", "module"], order_by="module, title"):
+        app = mods.get(pg.module, "")
+        title = cstr(pg.title or pg.name).strip()
+        custom = app and app not in STANDARD_APPS and app in installed
+        if not (custom or "tool" in (pg.name + " " + title).lower()):
+            continue
+        if word and word not in (pg.name + " " + title).lower():
+            continue
+        try:
+            if not frappe.get_doc("Page", pg.name).is_permitted():
+                continue
+        except Exception:
+            continue
+        key = title.lower()
+        if key in seen:   # two pages with the same title: one entry
+            continue
+        seen.add(key)
+        pages.append({"tool": title, "app": app, "module": pg.module, "open": f"/app/{pg.name}"})
+    return {"tool_doctypes": doctypes, "company_pages": pages,
+            "count": {"tool_doctypes": len(doctypes), "company_pages": len(pages),
+                      "total": len(doctypes) + len(pages)},
+            "note": "Answer with both groups and the total; the 'open' path opens the tool."}
+
+
 # ---------------- search & SQL ----------------
 
 def _existing_fields(meta, fields):
@@ -2126,6 +2170,7 @@ FUNCTIONS = {
     "describe_report": describe_report,
     "run_report": run_report,
     "system_info": system_info,
+    "list_tools": list_tools,
     "search_records": search_records,
     "run_sql": run_sql,
     "employee_stats": employee_stats,
@@ -2194,6 +2239,12 @@ SCHEMAS = [
          "filters": {"type": "object", "description": "report filters by fieldname, dates as YYYY-MM-DD"},
          "limit": {"type": "integer"}},
          "required": ["report_name"]}},
+    {"name": "list_tools",
+     "description": "The tools / screens in this ERP: 'Tool' DocTypes (Rename Tool, Shift Assignment Tool ...) and "
+                    "the pages made in the company's own apps (Attendance Checking Tool, Leave Marking Tool, "
+                    "Attendance Correction ...). Use it for 'kitne / konse tools hain', 'which tools', 'tool kahan hai'.",
+     "parameters": {"type": "object", "properties": {
+         "search": {"type": "string", "description": "optional word, e.g. 'attendance', 'leave'"}}}},
     {"name": "system_info",
      "description": "Installed apps (with versions), companies and number of active employees on this ERP site.",
      "parameters": {"type": "object", "properties": {}}},
@@ -2380,6 +2431,7 @@ _SHORT = {
     "describe_report": "Filters a report needs.",
     "run_report": "Run a report with filters (dates YYYY-MM-DD). Returns totals and rows.",
     "system_info": "Installed apps, companies, number of active employees.",
+    "list_tools": "Tools / screens of this ERP (Tool DocTypes and the company's own pages).",
     "search_records": "Find a record by a name / word / ID the user said (employees first, then everything).",
     "employee_stats": "Exact employee count (Active by default) by department / branch / designation, grouped, "
                       "with names if asked. Understands short names like IT, HR, CEO.",

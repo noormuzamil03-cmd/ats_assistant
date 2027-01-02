@@ -24,7 +24,7 @@ from ats_assistant.assistant import llm
 
 GLOSSARY = "ATS AI Glossary"
 TOPICS = ["attendance", "leave", "reports", "salary", "automation", "web", "wo", "system", "sql", "overview", "sales", "stock",
-          "action"]
+          "action", "tools"]
 
 UNDERSTAND_PROMPT = """You prepare a user's message for an ERP assistant (HR / payroll / attendance / work orders).
 Today is {today} ({weekday}). {dates} {page}
@@ -36,7 +36,7 @@ Read the recent chat and the NEW message. Return ONLY a JSON object:
   same for IT, wo wala ...) from the chat. Turn relative dates into the exact dates given above (a period as
   "from YYYY-MM-DD to YYYY-MM-DD"). Fix spelling / voice mistakes. Keep names, IDs and numbers
   exactly. Do NOT answer it.>",
- "topics": [any of: attendance, leave, reports, salary, automation, web, wo, system, sql, overview, sales, stock, action],
+ "topics": [any of: attendance, leave, reports, salary, automation, web, wo, system, sql, overview, sales, stock, action, tools (the ERP's tools / screens)],
  "small_talk": <true only for greetings / thanks / chit-chat with no data needed>}}
 Topics: attendance = present/absent/late/checkin/checkout/overtime hours; leave = leave balance/applications;
 reports = a named report or register; salary = salary/payroll/overtime amount/what-if costs; automation = do something

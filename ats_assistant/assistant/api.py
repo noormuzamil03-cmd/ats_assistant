@@ -27,7 +27,8 @@ Rules:
 - Counts / totals: aggregate (exact). Employee counts or lists: employee_stats (Active only unless asked; never a
   'like' filter with short words such as IT / HR).
 - Your own functions (list_doctypes, query_records ...) are internal: never name, list or count them. "Tools" in a
-  question means the company's tools (Item / Item Group / Asset / machine); if it is unclear, ask which they mean.
+  question means the ERP's tools / screens: call list_tools (Tool DocTypes + the company's own pages); for
+  physical tools (Item / Asset / machine) search those instead.
   "What can you do" = answer in plain words (attendance, leaves, salary, work orders, reports, reminders, emails).
 - A named person, ID, item, machine or document: search_records first, then use the exact ID.
 - Unsure of a DocType or field: list_doctypes / describe_doctype. Dates YYYY-MM-DD (aaj = today, kal = yesterday).
@@ -129,6 +130,7 @@ GROUP_WORDS = {
     "web": ("president", "prime minister", "minister", "capital", "wikipedia", "who is", "kon hai", "kaun hai",
             "country", "history", "population", "ceo of", "world", "pakistan", "cricket", "weather"),
     "system": ("version", "installed", "apps", "system", "company"),
+    "tools": ("tool", "screen", "page"),
     "overview": ("summary", "khulasa", "overview", "dashboard", "sab ki", "sab kuch", "everything", "pending approval",
                  "approvals", "aprroval", "approval", "sb ki", "sab ka", "sb ka"),
     "action": ("duplicate", "remove", "hatao", "hata do", "hata den", "hatado", "delete", "cancel kar", "cancel karo",
@@ -143,7 +145,8 @@ GROUP_WORDS = {
 GROUP_TOOLS = {
     "attendance": ["attendance_summary", "missing_checkout"], "leave": ["leave_balance"],
     "reports": ["list_reports", "describe_report", "run_report"], "salary": ["payroll_baseline", "calculate"],
-    "automation": ["manage_automation"], "web": ["web_lookup"], "system": ["system_info"], "sql": ["run_sql"],
+    "automation": ["manage_automation"], "web": ["web_lookup"], "system": ["system_info"],
+    "tools": ["list_tools"], "sql": ["run_sql"],
     "wo": [], "memory": ["remember_term"], "overview": ["overview"], "sales": ["sales_baseline", "calculate"],
     "stock": ["stock_balance"],
     "action": ["plan_remove_duplicate_attendance", "plan_mark_attendance", "plan_cancel_records", "plan_update_field"],
@@ -456,7 +459,7 @@ TOOL_LABELS = {
     "query_records": "Reading records", "aggregate": "Calculating totals", "get_document": "Opening the record",
     "list_reports": "Looking for a report", "describe_report": "Reading report filters", "run_report": "Running the report",
     "run_sql": "Querying the database", "web_lookup": "Searching Wikipedia", "list_doctypes": "Looking up tables",
-    "describe_doctype": "Reading fields", "system_info": "Reading system info",
+    "describe_doctype": "Reading fields", "system_info": "Reading system info", "list_tools": "Finding the tools",
     "plan_remove_duplicate_attendance": "Finding duplicate attendance", "plan_mark_attendance": "Preparing attendance",
     "plan_cancel_records": "Preparing the list", "plan_update_field": "Preparing the change",
 }
@@ -524,14 +527,16 @@ def _no_internals(question, text):
     said = cstr(getattr(frappe.local, "ats_ai_user_text", None) or "") + " " + cstr(question)
     if text_lang(said) != "en":
         return ("Aap \"tools\" se kya poochh rahe hain?\n\n"
-                "- **Company ke tools / saamaan** (Items, Assets, machines): naam ya group batayein, main ERP se "
-                "gin kar bata dunga.\n"
+                "- **ERP ke tools / screens** (jaise Attendance Checking Tool, Leave Marking Tool): poochhein "
+                "\"ERP mein konse tools hain\".\n"
+                "- **Company ka saamaan** (Items, Assets, machines): naam ya group batayein.\n"
                 "- **Main kya kar sakta hun:** attendance aur late, leaves aur encashment, salary, gratuity, work "
                 "orders aur work permits, vehicle repairs, reports chalana, Excel nikalna, aur reminders ya daily "
                 "email set karna.")
     return ("What do you mean by \"tools\"?\n\n"
-            "- **The company's tools / equipment** (Items, Assets, machines): tell me the name or group and I will "
-            "count them from the ERP.\n"
+            "- **The ERP's tools / screens** (e.g. Attendance Checking Tool, Leave Marking Tool): ask \"which tools "
+            "are in the ERP\".\n"
+            "- **The company's equipment** (Items, Assets, machines): tell me the name or group.\n"
             "- **What I can do:** attendance and late arrivals, leaves and encashment, salary, gratuity, work orders "
             "and work permits, vehicle repairs, running reports, Excel exports, and reminders or daily emails.")
 
@@ -658,6 +663,8 @@ def _answer(question, history, calls, rid=None, page_rule=""):
         groups.discard("sql")   # run_sql on Attendance gives wrong counts for a day's attendance
     absent_punch = att_question and bool(ABSENT_PUNCH_Q.search(question))
     # only for ONE employee: an employee id in the question, or an employee / leave document open on the page
+    if re.search(r"\btools?\b", question, re.I):
+        groups.add("tools")
     leave_flow = bool(LEAVE_FLOW_Q.search(question)) and not absent_punch and bool(
         re.search(r"\b\d{3,6}\b", question) or "Its employee ID is" in cstr(page_rule))
     if leave_flow:
