@@ -426,6 +426,7 @@ def ask(question: str, history: str | None = None, voice: str | int | None = Non
     calls = []
     frappe.local.ats_ai_datasets = []
     frappe.local.ats_ai_actions = []
+    frappe.local.ats_ai_links = {}
     frappe.local.ats_ai_user_text = _user_text(question, history)
     page_rule, page_label = _page_context(context)
     result = _answer(question, history, calls, cstr(rid)[:40], page_rule)
@@ -515,6 +516,20 @@ def _words(text):
     lines = [ln for ln in cstr(text).splitlines() if not ln.strip().startswith("|")]
     prose = re.sub(r"\[[^\]]*\]\([^)]*\)", "", "\n".join(lines))
     return re.findall(r"[A-Za-z']+", prose.lower())
+
+
+def _linkify(text):
+    """Names of the ERP tools found in this answer become links that open them in the desk (the chat window
+    opens /app links in place). Only names a tool returned (list_tools) are linked, each where it is not a link yet."""
+    links = getattr(frappe.local, "ats_ai_links", None) or {}
+    text = cstr(text)
+    for name in sorted(links, key=len, reverse=True):
+        url = links[name]
+        if not name or not url or name not in text:
+            continue
+        pat = re.compile(r"(?<![\[\w/-])" + re.escape(name) + r"(?![\w]|\]\(|\s+Item\b)", re.I)
+        text = pat.sub(lambda m: f"[{m.group(0)}]({url})", text)
+    return text
 
 
 def _no_internals(question, text):
@@ -784,7 +799,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                         continue
                 text = _with_table(question, _plain(_same_script(question, text)),
                                    pick_datasets(text, getattr(frappe.local, "ats_ai_datasets", None) or []))
-                return {"answer": _no_internals(question, text), "tools": used, "provider": provider}
+                return {"answer": _linkify(_no_internals(question, text)), "tools": used, "provider": provider}
             messages.append({"role": "assistant", "content": reply["text"], "tool_calls": reply["tool_calls"]})
             for tc in reply["tool_calls"]:
                 used.append(tc["name"])
@@ -816,7 +831,7 @@ def _answer(question, history, calls, rid=None, page_rule=""):
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "name": tc["name"], "content": output})
         final = _final_answer(system, question, messages)
         if final:
-            return {"answer": _no_internals(question, _plain(_same_script(question, final))), "tools": used,
+            return {"answer": _linkify(_no_internals(question, _plain(_same_script(question, final)))), "tools": used,
                     "provider": provider}
         return {"answer": "This took too many steps. Please ask the question in a simpler way.",
                 "tools": used, "provider": provider, "error_text": "Too many steps"}

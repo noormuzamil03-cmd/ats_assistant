@@ -969,6 +969,12 @@ def list_tools(search=None):
             continue
         seen.add(key)
         pages.append({"tool": title, "app": app, "module": pg.module, "open": f"/app/{pg.name}"})
+    # the chat turns these names into links that open the tool (see api._linkify)
+    links = getattr(frappe.local, "ats_ai_links", None)
+    if links is None:
+        links = frappe.local.ats_ai_links = {}
+    for t in doctypes + pages:
+        links[t["tool"]] = t["open"]
     return {"tool_doctypes": doctypes, "company_pages": pages,
             "count": {"tool_doctypes": len(doctypes), "company_pages": len(pages),
                       "total": len(doctypes) + len(pages)},
